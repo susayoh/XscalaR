@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { formatBytes, formatDuration } from '../lib/engine';
+import { formatBytes, formatDuration, hasJobConfigOverride } from '../lib/engine';
 import type { HistoryEntry, Job } from '../lib/engine';
+import { engineForModel } from '../lib/models';
+import type { ModelSpec } from '../lib/models';
 
 export interface QueueItem extends Job {
   thumb?: string;
@@ -13,6 +15,7 @@ interface QueueSidebarProps {
   history: HistoryEntry[];
   running: boolean;
   compact: boolean;
+  customOnnxModels?: ModelSpec[];
   onSelect: (id: string) => void;
   onReorder: (fromIndex: number, toIndex: number) => void;
   onRemoveItem: (id: string) => void;
@@ -41,6 +44,7 @@ export function QueueSidebar({
   history,
   running,
   compact,
+  customOnnxModels = [],
   onSelect,
   onReorder,
   onRemoveItem,
@@ -217,6 +221,20 @@ export function QueueSidebar({
                       <div className="text-[10px] font-mono text-[#A6A29A] truncate">
                         {it.inStat?.width ? `${it.inStat.width}×${it.inStat.height}` : '—'} · {formatBytes(it.inStat?.bytes)}
                       </div>
+
+                      {hasJobConfigOverride(it) && (
+                        <div className="mt-0.5 flex items-center gap-1 min-w-0">
+                          <span
+                            className="inline-block px-1 py-px rounded bg-[#D97757]/15 border border-[#D97757]/50 text-[8.5px] font-mono text-[#D97757] truncate max-w-full"
+                            title="This image uses custom per-image settings"
+                          >
+                            custom
+                            {it.configOverride?.model
+                              ? ` · ${engineForModel(it.configOverride.model, customOnnxModels).toUpperCase()} · ${it.configOverride.model}`
+                              : ''}
+                          </span>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between gap-1 mt-0.5">
                         <span

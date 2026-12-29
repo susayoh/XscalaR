@@ -490,6 +490,77 @@ export interface ImageStat {
   height?: number;
 }
 
+export type JobConfigOverride = Partial<
+  Pick<
+    Settings,
+    | 'model'
+    | 'scale'
+    | 'format'
+    | 'outputDir'
+    | 'nameTemplate'
+    | 'skipExisting'
+    | 'postDownscale'
+    | 'jpgQuality'
+    | 'tileSize'
+    | 'threads'
+    | 'overlappedTiling'
+    | 'tileOverlap'
+    | 'qualityMode'
+    | 'shiftedPass'
+    | 'tta'
+    | 'onnxTileSize'
+    | 'onnxOverlap'
+    | 'onnxProvider'
+  >
+>;
+
+export const JOB_OVERRIDE_KEYS: readonly (keyof JobConfigOverride)[] = [
+  'model',
+  'scale',
+  'format',
+  'outputDir',
+  'nameTemplate',
+  'skipExisting',
+  'postDownscale',
+  'jpgQuality',
+  'tileSize',
+  'threads',
+  'overlappedTiling',
+  'tileOverlap',
+  'qualityMode',
+  'shiftedPass',
+  'tta',
+  'onnxTileSize',
+  'onnxOverlap',
+  'onnxProvider',
+] as const;
+
+export function pickJobConfigOverride(patch: Partial<Settings>): JobConfigOverride {
+  const out: JobConfigOverride = {};
+  for (const key of JOB_OVERRIDE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key) && patch[key] !== undefined) {
+      (out as Record<string, unknown>)[key] = patch[key];
+    }
+  }
+  return out;
+}
+
+export function hasJobConfigOverride(job?: Pick<Job, 'configOverride'> | null): boolean {
+  return Boolean(job?.configOverride && Object.keys(job.configOverride).length > 0);
+}
+
+export function resolveJobSettings(base: Settings, job?: Pick<Job, 'configOverride'> | null): Settings {
+  const ov = job?.configOverride;
+  if (!ov || !Object.keys(ov).length) return base;
+  const merged: Settings = { ...base, ...ov };
+  return {
+    ...merged,
+    threads: normalizeThreads(merged.threads),
+    tileOverlap: clampOverlap(merged.tileOverlap),
+    jpgQuality: clampJpgQuality(merged.jpgQuality),
+  };
+}
+
 export interface Job {
   id: string;
   input: string;
@@ -508,6 +579,7 @@ export interface Job {
   usedTileSize?: number;
   engine?: EngineKind;
   provider?: string;
+  configOverride?: JobConfigOverride;
 }
 
 export interface HistoryItemSnapshot {
@@ -576,6 +648,18 @@ export function outputPath(
     format,
   });
   return `${dir}${joiner}${fileName}`;
+}
+
+export function computeJobOutputPath(
+  input: string,
+  base: Settings,
+  job?: Pick<Job, 'configOverride'> | null,
+): string {
+  const resolved = resolveJobSettings(base, job);
+  return outputPath(input, resolved.outputDir, resolved.format, effectiveScale(resolved), {
+    model: resolved.model,
+    nameTemplate: resolved.nameTemplate,
+  });
 }
 
 export function buildArgs(

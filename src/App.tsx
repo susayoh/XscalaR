@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   clampJpgQuality,
+  computeJobOutputPath,
   DEFAULT_SETTINGS,
   effectiveScale,
   formatBytes,
   formatOutputName,
+  hasJobConfigOverride,
   normalizeThreads,
   outputPath,
+  pickJobConfigOverride,
   removeCompleted,
   reorderItems,
+  resolveJobSettings,
 } from './lib/engine';
 import type { Format, HistoryEntry, Settings } from './lib/engine';
 import {
@@ -53,6 +57,7 @@ export default function App() {
   const [onnxModels, setOnnxModels] = useState<OnnxModelStatus[]>([]);
   const [installedNcnnIds, setInstalledNcnnIds] = useState<string[] | null>(null);
   const [onnxDownload, setOnnxDownload] = useState<OnnxDownloadProgress | null>(null);
+  const [editScope, setEditScope] = useState<'global' | 'item'>('global');
   const [notice, setNotice] = useState<string | null>(null);
 
   const settingsRef = useRef(settings);
@@ -282,16 +287,13 @@ export default function App() {
       if (next.exePath !== settingsRef.current.exePath) {
         void refreshEngineExists(next.exePath);
       }
-      // Keep queued item output paths in sync with current template/output settings
+      // Keep queued item output paths in sync while preserving per-item overrides
       setItems((prev) =>
         prev.map((it) =>
           it.status === 'queued'
             ? {
                 ...it,
-                output: outputPath(it.input, next.outputDir, next.format, effectiveScale(next), {
-                  model: next.model,
-                  nameTemplate: next.nameTemplate,
-                }),
+                output: computeJobOutputPath(it.input, next, it),
               }
             : it,
         ),
@@ -333,30 +335,28 @@ export default function App() {
     const b = bridge();
     if (!b) return;
     const s = settingsRef.current;
-    const isOnnx = engineForModel(s.model, s.customOnnxModels || []) === 'onnx';
-    if (!isOnnx && (!s.exePath || !(await b.fileExists(s.exePath)))) {
+    const pending = itemsRef.current.filter((i) => i.status !== 'done' && i.status !== 'skipped');
+    if (!pending.length) {
+      showNotice('All items are already completed.');
+      return;
+    }
+    const needsNcnn = pending.some(
+      (i) => engineForModel(resolveJobSettings(s, i).model, s.customOnnxModels || []) === 'ncnn',
+    );
+    if (needsNcnn && (!s.exePath || !(await b.fileExists(s.exePath)))) {
       setSettingsOpen(true);
       setLog((l) => [...l, 'Configure realesrgan-ncnn-vulkan.exe first (auto-detect, browse, or download).']);
       return;
     }
     const finalScale = effectiveScale(s);
-    const jobs = itemsRef.current
-      .filter((i) => i.status !== 'done' && i.status !== 'skipped')
-      .map((i) => ({
-        ...i,
-        output: outputPath(i.input, s.outputDir, s.format, finalScale, {
-          model: s.model,
-          nameTemplate: s.nameTemplate,
-        }),
-        status: 'queued' as const,
-        error: undefined,
-        progress: undefined,
-        etaSeconds: undefined,
-      }));
-    if (!jobs.length) {
-      showNotice('All items are already completed.');
-      return;
-    }
+    const jobs = pending.map((i) => ({
+      ...i,
+      output: computeJobOutputPath(i.input, s, i),
+      status: 'queued' as const,
+      error: undefined,
+      progress: undefined,
+      etaSeconds: undefined,
+    }));
 
     setItems((p) =>
       p.map((i) => {
@@ -418,7 +418,8 @@ export default function App() {
       const target = itemsRef.current.find((i) => i.id === id);
       if (!target || !target.resumeDir) return;
       const s = settingsRef.current;
-      const isOnnx = engineForModel(s.model, s.customOnnxModels || []) === 'onnx';
+      const targetSettings = resolveJobSettings(s, target);
+      const isOnnx = engineForModel(targetSettings.model, s.customOnnxModels || []) === 'onnx';
       if (!isOnnx && (!s.exePath || !(await b.fileExists(s.exePath)))) {
         setSettingsOpen(true);
         return;
@@ -494,29 +495,93 @@ export default function App() {
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
   const compact = settings.density === 'compact';
 
+  const isItemScope = editScope === 'item' && Boolean(sel);
+  const selHasCustom = hasJobConfigOverride(sel);
+  const itemLocked = isItemScope && sel?.status === 'running';
+  const activeCfg = useMemo(
+    () => (isItemScope && sel ? resolveJobSettings(settings, sel) : settings),
+    [isItemScope, sel, settings],
+  );
+
+  const updateCfg = useCallback(
+    (patch: Partial<Settings>) => {
+      if (isItemScope && sel) {
+        if (sel.status === 'running') return;
+        const delta = pickJobConfigOverride(patch);
+        if (!Object.keys(delta).length) return;
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.id !== sel.id) return it;
+            const nextOverride = { ...(it.configOverride || {}), ...delta };
+            return {
+              ...it,
+              configOverride: nextOverride,
+              output: computeJobOutputPath(it.input, settingsRef.current, { configOverride: nextOverride }),
+            };
+          }),
+        );
+      } else {
+        save({ ...settingsRef.current, ...patch });
+      }
+    },
+    [isItemScope, save, sel],
+  );
+
+  const resetSelectedOverride = useCallback(() => {
+    if (!sel || sel.status === 'running') return;
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === sel.id
+          ? {
+              ...it,
+              configOverride: undefined,
+              output: computeJobOutputPath(it.input, settingsRef.current, null),
+            }
+          : it,
+      ),
+    );
+    showNotice('Image reset to shared global settings.');
+  }, [sel, showNotice]);
+
+  const applySelectedToAll = useCallback(() => {
+    if (!sel) return;
+    const ov = pickJobConfigOverride(resolveJobSettings(settingsRef.current, sel));
+    const nextGlobal: Settings = { ...settingsRef.current, ...ov };
+    setSettings(nextGlobal);
+    void bridge()?.setSettings(nextGlobal);
+    setItems((prev) =>
+      prev.map((it) =>
+        it.status === 'queued'
+          ? {
+              ...it,
+              configOverride: undefined,
+              output: computeJobOutputPath(it.input, nextGlobal, null),
+            }
+          : it,
+      ),
+    );
+    setEditScope('global');
+    showNotice('Applied this image’s settings to all queued images.');
+  }, [sel, showNotice]);
+
   const visibleNcnnModels = useMemo(() => {
     if (installedNcnnIds === null) return NCNN_MODELS;
-    return NCNN_MODELS.filter((m) => installedNcnnIds.includes(m.id) || m.id === settings.model);
-  }, [installedNcnnIds, settings.model]);
+    return NCNN_MODELS.filter((m) => installedNcnnIds.includes(m.id) || m.id === activeCfg.model);
+  }, [installedNcnnIds, activeCfg.model]);
 
-  const activeEngine = engineForModel(settings.model, settings.customOnnxModels || []);
-  const activeModelSpec = resolveModel(settings.model, settings.customOnnxModels || []);
-  const activeOnnxStatus = onnxModels.find((m) => m.id === settings.model);
+  const activeEngine = engineForModel(activeCfg.model, settings.customOnnxModels || []);
+  const activeModelSpec = resolveModel(activeCfg.model, settings.customOnnxModels || []);
+  const activeOnnxStatus = onnxModels.find((m) => m.id === activeCfg.model);
   const engineBadgeReady = activeEngine === 'onnx' ? true : engineExists;
 
-  const finalScale = effectiveScale(settings);
-  const scaleLabel = settings.postDownscale ? '4x→2x' : `${settings.scale}x`;
+  const finalScale = effectiveScale(activeCfg);
+  const scaleLabel = activeCfg.postDownscale ? '4x→2x' : `${activeCfg.scale}x`;
   const previewFilename = sel
-    ? basename(
-        outputPath(sel.input, settings.outputDir, settings.format, finalScale, {
-          model: settings.model,
-          nameTemplate: settings.nameTemplate,
-        }),
-      )
-    : formatOutputName('image', settings.nameTemplate, {
-        model: settings.model,
+    ? basename(computeJobOutputPath(sel.input, settings, sel))
+    : formatOutputName('image', activeCfg.nameTemplate, {
+        model: activeCfg.model,
         scale: finalScale,
-        format: settings.format,
+        format: activeCfg.format,
       });
 
   return (
@@ -541,7 +606,7 @@ export default function App() {
         </span>
         <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/15 border border-[#D4A853]/50 text-[10px] font-mono text-[#D4A853]">
           {activeEngine === 'onnx'
-            ? `ONNX Runtime · ${settings.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
+            ? `ONNX Runtime · ${activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
             : 'Real-ESRGAN · NCNN/Vulkan'}
         </span>
         <button
@@ -605,6 +670,7 @@ export default function App() {
           history={history}
           running={running}
           compact={compact}
+          customOnnxModels={settings.customOnnxModels || []}
           onSelect={setSelected}
           onReorder={(from, to) => setItems((prev) => reorderItems(prev, from, to))}
           onRemoveItem={(id) => {
@@ -684,12 +750,70 @@ export default function App() {
             </button>
           </div>
 
+          {sel && (
+            <div className="space-y-1.5 -mt-1">
+              <div className="flex rounded-md overflow-hidden border border-[#2A2824] bg-[#1A1917]">
+                <button
+                  onClick={() => setEditScope('global')}
+                  className={`flex-1 py-1 text-[10px] font-mono cursor-pointer transition-colors ${
+                    !isItemScope
+                      ? 'bg-[#D97757]/20 text-[#D97757] font-semibold'
+                      : 'text-[#A6A29A] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  All images
+                </button>
+                <button
+                  onClick={() => setEditScope('item')}
+                  className={`flex-1 py-1 text-[10px] font-mono cursor-pointer transition-colors border-l border-[#2A2824] ${
+                    isItemScope
+                      ? 'bg-[#D97757]/20 text-[#D97757] font-semibold'
+                      : 'text-[#A6A29A] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  This image{selHasCustom ? ' ●' : ''}
+                </button>
+              </div>
+              {isItemScope && (
+                <div className="space-y-1 px-2 py-1.5 rounded bg-[#1A1917] border border-[#2A2824]">
+                  <div className="text-[9.5px] font-mono text-[#ECEAE4] truncate" title={sel.input}>
+                    {basename(sel.input)}
+                  </div>
+                  <div className="text-[9px] font-mono text-[#A6A29A]">
+                    {itemLocked
+                      ? 'Running — wait or cancel to edit'
+                      : selHasCustom
+                        ? 'Custom override active'
+                        : 'Inheriting global — edit to override'}
+                  </div>
+                  <div className="flex gap-1 pt-0.5">
+                    <button
+                      className={btn + ' flex-1 justify-center !py-0.5 !text-[9.5px]'}
+                      disabled={!selHasCustom || itemLocked}
+                      onClick={resetSelectedOverride}
+                    >
+                      Use global
+                    </button>
+                    <button
+                      className={btn + ' flex-1 justify-center !py-0.5 !text-[9.5px]'}
+                      disabled={itemLocked}
+                      onClick={applySelectedToAll}
+                    >
+                      Apply to all
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-3' : 'space-y-3'}>
           <div>
             <div className={labelCls}>Engine</div>
             {activeEngine === 'onnx' ? (
               <>
                 <div className="text-[10px] font-mono break-all my-1 text-[#6B9E78]">
-                  ONNX Runtime · {settings.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}
+                  ONNX Runtime · {activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}
                 </div>
                 <div className="text-[9.5px] font-mono text-[#6E6A63] mb-1">
                   {activeOnnxStatus?.downloaded
@@ -725,8 +849,8 @@ export default function App() {
             <div className={labelCls}>Model</div>
             <select
               className={fieldCls + ' mt-1'}
-              value={settings.model}
-              onChange={(e) => save({ ...settings, model: e.target.value })}
+              value={activeCfg.model}
+              onChange={(e) => updateCfg({ model: e.target.value })}
             >
               <optgroup label="ONNX (DirectML / CPU)">
                 {ONNX_MODELS.map((m) => (
@@ -764,7 +888,7 @@ export default function App() {
                 ⚠ {activeModelSpec.slowWarning}
               </div>
             )}
-            {activeEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(settings.model) && (
+            {activeEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(activeCfg.model) && (
               <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
                 ⚠ Model files missing from engine models/ folder. Pick an installed model.
               </div>
@@ -802,7 +926,7 @@ export default function App() {
           <div>
             <div className="flex items-center justify-between">
               <div className={labelCls}>Scale</div>
-              {settings.postDownscale && (
+              {activeCfg.postDownscale && (
                 <span className="text-[10px] font-mono text-[#D97757]">4x→2x</span>
               )}
             </div>
@@ -810,10 +934,10 @@ export default function App() {
               {([2, 3, 4] as const).map((s) => (
                 <button
                   key={s}
-                  disabled={settings.postDownscale}
-                  onClick={() => save({ ...settings, scale: s })}
+                  disabled={activeCfg.postDownscale}
+                  onClick={() => updateCfg({ scale: s })}
                   className={`flex-1 py-1 rounded-md text-[11px] font-mono border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                    !settings.postDownscale && settings.scale === s
+                    !activeCfg.postDownscale && activeCfg.scale === s
                       ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                       : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
                   }`}
@@ -825,8 +949,8 @@ export default function App() {
             <label className="flex items-center gap-2 mt-1.5 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={settings.postDownscale}
-                onChange={(e) => save({ ...settings, postDownscale: e.target.checked })}
+                checked={activeCfg.postDownscale}
+                onChange={(e) => updateCfg({ postDownscale: e.target.checked })}
                 className="accent-[#D97757] w-3.5 h-3.5"
               />
               <span className="text-[11px] text-[#A6A29A]">4x → 2x post-downscale</span>
@@ -837,26 +961,26 @@ export default function App() {
             <div className={labelCls}>Format</div>
             <select
               className={fieldCls + ' mt-1'}
-              value={settings.format}
-              onChange={(e) => save({ ...settings, format: e.target.value as Format })}
+              value={activeCfg.format}
+              onChange={(e) => updateCfg({ format: e.target.value as Format })}
             >
               <option value="png">png</option>
               <option value="jpg">jpg</option>
               <option value="webp">webp</option>
             </select>
-            {settings.format === 'jpg' && (
+            {activeCfg.format === 'jpg' && (
               <div className="mt-2 space-y-1">
                 <div className="flex items-center justify-between text-[10px] font-mono text-[#A6A29A]">
                   <span>JPG quality</span>
-                  <span className="text-[#ECEAE4]">{clampJpgQuality(settings.jpgQuality)}%</span>
+                  <span className="text-[#ECEAE4]">{clampJpgQuality(activeCfg.jpgQuality)}%</span>
                 </div>
                 <input
                   type="range"
                   min={50}
                   max={100}
                   step={1}
-                  value={clampJpgQuality(settings.jpgQuality)}
-                  onChange={(e) => save({ ...settings, jpgQuality: clampJpgQuality(Number(e.target.value)) })}
+                  value={clampJpgQuality(activeCfg.jpgQuality)}
+                  onChange={(e) => updateCfg({ jpgQuality: clampJpgQuality(Number(e.target.value)) })}
                   className="w-full accent-[#D97757] cursor-pointer"
                 />
               </div>
@@ -869,8 +993,8 @@ export default function App() {
               <div className="mt-1">
                 <select
                   className={fieldCls + ' !py-1'}
-                  value={settings.onnxProvider}
-                  onChange={(e) => save({ ...settings, onnxProvider: e.target.value as OnnxProvider })}
+                  value={activeCfg.onnxProvider}
+                  onChange={(e) => updateCfg({ onnxProvider: e.target.value as OnnxProvider })}
                 >
                   <option value="dml">DirectML (GPU)</option>
                   <option value="cpu">CPU fallback</option>
@@ -879,10 +1003,10 @@ export default function App() {
               <div className="flex gap-1 mt-1.5">
                 <button
                   onClick={() =>
-                    save({ ...settings, onnxTileSize: ONNX_PRESETS.quality.tileSize, onnxOverlap: ONNX_PRESETS.quality.overlap })
+                    updateCfg({ onnxTileSize: ONNX_PRESETS.quality.tileSize, onnxOverlap: ONNX_PRESETS.quality.overlap })
                   }
                   className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                    settings.onnxTileSize === 256 && settings.onnxOverlap === 32
+                    activeCfg.onnxTileSize === 256 && activeCfg.onnxOverlap === 32
                       ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                       : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
                   }`}
@@ -891,10 +1015,10 @@ export default function App() {
                 </button>
                 <button
                   onClick={() =>
-                    save({ ...settings, onnxTileSize: ONNX_PRESETS.fast.tileSize, onnxOverlap: ONNX_PRESETS.fast.overlap })
+                    updateCfg({ onnxTileSize: ONNX_PRESETS.fast.tileSize, onnxOverlap: ONNX_PRESETS.fast.overlap })
                   }
                   className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                    settings.onnxTileSize === 384 && settings.onnxOverlap === 16
+                    activeCfg.onnxTileSize === 384 && activeCfg.onnxOverlap === 16
                       ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                       : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
                   }`}
@@ -906,9 +1030,9 @@ export default function App() {
                 {ONNX_TILE_OPTIONS.map((t) => (
                   <button
                     key={t}
-                    onClick={() => save({ ...settings, onnxTileSize: t })}
+                    onClick={() => updateCfg({ onnxTileSize: t })}
                     className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                      settings.onnxTileSize === t
+                      activeCfg.onnxTileSize === t
                         ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                         : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
                     }`}
@@ -922,9 +1046,9 @@ export default function App() {
                 {ONNX_OVERLAP_OPTIONS.map((ov) => (
                   <button
                     key={ov}
-                    onClick={() => save({ ...settings, onnxOverlap: ov })}
+                    onClick={() => updateCfg({ onnxOverlap: ov })}
                     className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                      settings.onnxOverlap === ov
+                      activeCfg.onnxOverlap === ov
                         ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                         : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
                     }`}
@@ -941,9 +1065,9 @@ export default function App() {
                 {[64, 100, 128, 200, 256].map((preset) => (
                   <button
                     key={preset}
-                    onClick={() => save({ ...settings, tileSize: preset })}
+                    onClick={() => updateCfg({ tileSize: preset })}
                     className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                      settings.tileSize === preset
+                      activeCfg.tileSize === preset
                         ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                         : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
                     }`}
@@ -957,19 +1081,18 @@ export default function App() {
                 <input
                   type="text"
                   className={fieldCls + ' !py-1'}
-                  value={settings.threads}
-                  onChange={(e) => save({ ...settings, threads: e.target.value })}
-                  onBlur={(e) => save({ ...settings, threads: normalizeThreads(e.target.value) })}
+                  value={activeCfg.threads}
+                  onChange={(e) => updateCfg({ threads: e.target.value })}
+                  onBlur={(e) => updateCfg({ threads: normalizeThreads(e.target.value) })}
                 />
               </div>
               <div className="space-y-1 mt-2">
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={settings.qualityMode}
+                    checked={activeCfg.qualityMode}
                     onChange={(e) =>
-                      save({
-                        ...settings,
+                      updateCfg({
                         qualityMode: e.target.checked,
                         ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 64, tileSize: 256, threads: '1:1:1', tta: true } : {}),
                       })
@@ -981,20 +1104,20 @@ export default function App() {
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={settings.overlappedTiling || settings.qualityMode}
-                    disabled={settings.qualityMode}
-                    onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
+                    checked={activeCfg.overlappedTiling || activeCfg.qualityMode}
+                    disabled={activeCfg.qualityMode}
+                    onChange={(e) => updateCfg({ overlappedTiling: e.target.checked })}
                     className="accent-[#D97757] w-3.5 h-3.5"
                   />
                   <span className="text-[11px] text-[#A6A29A]">
-                    Overlapped tiling ({settings.qualityMode ? 64 : settings.tileOverlap}px)
+                    Overlapped tiling ({activeCfg.qualityMode ? 64 : activeCfg.tileOverlap}px)
                   </span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={settings.shiftedPass}
-                    onChange={(e) => save({ ...settings, shiftedPass: e.target.checked })}
+                    checked={activeCfg.shiftedPass}
+                    onChange={(e) => updateCfg({ shiftedPass: e.target.checked })}
                     className="accent-[#D97757] w-3.5 h-3.5"
                   />
                   <span className="text-[11px] text-[#A6A29A]">Shifted Pass 2 (blend)</span>
@@ -1002,9 +1125,9 @@ export default function App() {
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={settings.tta || settings.qualityMode}
-                    disabled={settings.qualityMode}
-                    onChange={(e) => save({ ...settings, tta: e.target.checked })}
+                    checked={activeCfg.tta || activeCfg.qualityMode}
+                    disabled={activeCfg.qualityMode}
+                    onChange={(e) => updateCfg({ tta: e.target.checked })}
                     className="accent-[#D97757] w-3.5 h-3.5"
                   />
                   <span className="text-[11px] text-[#A6A29A]">TTA quality mode (-x)</span>
@@ -1016,7 +1139,7 @@ export default function App() {
           <div>
             <div className={labelCls}>Output</div>
             <div className="text-[10px] font-mono text-[#A6A29A] break-all mt-1">
-              {settings.outputDir || 'same folder as input'}
+              {activeCfg.outputDir || 'same folder as input'}
             </div>
             <div
               className="text-[10px] font-mono text-[#6B9E78] truncate mt-0.5"
@@ -1027,14 +1150,14 @@ export default function App() {
             <div className="flex gap-1 mt-1.5">
               <button
                 className={btn + ' flex-1 justify-center'}
-                onClick={() => void bridge()?.pickFolder().then((p) => p && save({ ...settings, outputDir: p }))}
+                onClick={() => void bridge()?.pickFolder().then((p) => p && updateCfg({ outputDir: p }))}
               >
                 Folder…
               </button>
               <button
                 className={btn}
-                disabled={!settings.outputDir}
-                onClick={() => save({ ...settings, outputDir: '' })}
+                disabled={!activeCfg.outputDir}
+                onClick={() => updateCfg({ outputDir: '' })}
               >
                 Reset
               </button>
@@ -1042,12 +1165,13 @@ export default function App() {
             <label className="flex items-center gap-2 mt-2 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={settings.skipExisting}
-                onChange={(e) => save({ ...settings, skipExisting: e.target.checked })}
+                checked={activeCfg.skipExisting}
+                onChange={(e) => updateCfg({ skipExisting: e.target.checked })}
                 className="accent-[#D97757] w-3.5 h-3.5"
               />
               <span className="text-[11px] text-[#A6A29A]">Skip existing outputs</span>
             </label>
+          </div>
           </div>
         </aside>
       </div>

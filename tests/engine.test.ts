@@ -13,6 +13,7 @@ import {
   auditTileSharpness,
   buildArgs,
   clampJpgQuality,
+  computeJobOutputPath,
   computePixelStats,
   computeShiftedTileGrid,
   computeTileGrid,
@@ -26,8 +27,11 @@ import {
   formatDuration,
   formatOutputName,
   gpuModelKey,
+  hasJobConfigOverride,
   isImagePath,
   isProgressOnlyLine,
+  pickJobConfigOverride,
+  resolveJobSettings,
   laplacianVariance,
   meanAbsLumaDiff,
   needsPostProcess,
@@ -300,5 +304,45 @@ describe('engine', () => {
     const bad = nchwFloat32ToRgba(chw, 2, 1);
     expect(bad.hasNonFinite).toBe(true);
     expect(bad.nonFiniteCount).toBe(1);
+  });
+
+  it('resolves per-image config overrides without affecting shared global settings', () => {
+    const base = {
+      ...DEFAULT_SETTINGS,
+      model: '4xPurePhoto-RealPLSKR',
+      format: 'png' as const,
+      scale: 4 as const,
+      outputDir: 'C:\\out',
+    };
+    const plainJob = { configOverride: undefined };
+    expect(hasJobConfigOverride(plainJob)).toBe(false);
+    expect(resolveJobSettings(base, plainJob)).toBe(base);
+
+    const patch = pickJobConfigOverride({
+      model: 'ultramix-balanced-4x',
+      format: 'jpg',
+      jpgQuality: 150,
+      postDownscale: true,
+      threads: 'bad',
+      exePath: 'C:\\should-ignore.exe',
+    });
+    expect('exePath' in patch).toBe(false);
+
+    const customJob = { configOverride: patch };
+    expect(hasJobConfigOverride(customJob)).toBe(true);
+    const resolved = resolveJobSettings(base, customJob);
+    expect(resolved.model).toBe('ultramix-balanced-4x');
+    expect(resolved.format).toBe('jpg');
+    expect(resolved.jpgQuality).toBe(100);
+    expect(resolved.threads).toBe('1:1:1');
+    expect(resolved.exePath).toBe(base.exePath);
+    expect(base.model).toBe('4xPurePhoto-RealPLSKR');
+
+    expect(computeJobOutputPath('C:\\in\\portrait.png', base, plainJob)).toBe(
+      'C:\\out\\portrait_x4_4xPurePhoto-RealPLSKR.png',
+    );
+    expect(computeJobOutputPath('C:\\in\\portrait.png', base, customJob)).toBe(
+      'C:\\out\\portrait_x2_ultramix-balanced-4x.jpg',
+    );
   });
 });

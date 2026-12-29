@@ -20,6 +20,7 @@ import {
   normalizeRestoredJobs,
   normalizeThreads,
   resolveEffectiveTileSize,
+  resolveJobSettings,
   Settings,
 } from '../src/lib/engine';
 import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
@@ -480,8 +481,9 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       continue;
     }
 
+    const jobSettings = resolveJobSettings(safeSettings, job);
     const resumeDir = options?.resumeMap?.[job.id] ?? job.resumeDir;
-    if (!resumeDir && safeSettings.skipExisting && fs.existsSync(job.output)) {
+    if (!resumeDir && jobSettings.skipExisting && fs.existsSync(job.output)) {
       const outputStat = statImage(job.output);
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
       send('log', `SKIP (exists): ${job.output}`);
@@ -490,8 +492,8 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     currentJobId = job.id;
     const startedAt = Date.now();
-    const target: ModelRunTarget = { modelId: safeSettings.model };
-    const jobEngine = engineForModel(target.modelId, safeSettings.customOnnxModels);
+    const target: ModelRunTarget = { modelId: jobSettings.model };
+    const jobEngine = engineForModel(target.modelId, jobSettings.customOnnxModels);
 
     send('job-status', {
       id: job.id,
@@ -506,7 +508,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
-      const res = await executeModelTarget(job, target, safeSettings, resumeDir, {
+      const res = await executeModelTarget(job, target, jobSettings, resumeDir, {
         onLog: (line) => send('log', line),
         onProgress: (pct) => {
           const elapsedMs = Date.now() - startedAt;
@@ -722,7 +724,7 @@ app.whenReady().then(() => {
   ipcMain.handle('queue:get', () => normalizeRestoredJobs(readArrayJson<Job>(queueFile())));
   ipcMain.handle('queue:set', (_e, jobs: Job[]) => {
     const stripped = jobs.map(
-      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize, engine, provider }) => ({
+      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize, engine, provider, configOverride }) => ({
         id,
         input,
         output,
@@ -739,6 +741,7 @@ app.whenReady().then(() => {
         usedTileSize,
         engine,
         provider,
+        configOverride,
       }),
     );
     writeJson(queueFile(), stripped);
