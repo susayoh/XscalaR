@@ -8,16 +8,16 @@ Powered by [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) NCNN/Vulkan —
 
 ## Screenshots
 
-| Main Workstation (Before/After Slider) | Settings View |
-| --- | --- |
-| ![XscalaR workstation with before/after slider](docs/screenshot-main.png) | ![XscalaR Settings view](docs/screenshot-settings.png) |
+| Main Workstation (Before/After Slider) | Side-by-Side (Synced Zoom/Pan) | Settings View |
+| --- | --- | --- |
+| ![XscalaR workstation with before/after slider](docs/screenshot-main.png) | ![XscalaR side-by-side comparison](docs/screenshot-side-by-side.png) | ![XscalaR Settings view](docs/screenshot-settings.png) |
 
 ## Features (v1)
 
 - **Automatic Engine Detection & In-App Download**: Automatically searches `userData/engine`, `./engine/`, system `PATH`, `Downloads`, and common drive-root `realesrgan-ncnn-vulkan-*` folders on first run. Still lets you override manually or click **Download engine** in Settings to fetch the official Windows release zip directly into `userData/engine` with progress and cancel support.
-- **Dedicated Settings View (`Ctrl+,`)**: Configure engine path, default model/scale/format, tile size, output folder, naming templates, skip-existing behavior, and UI density (`Comfortable` / `Compact`). All settings persist automatically to `userData/settings.json`.
+- **Dedicated Settings View (`Ctrl+,`)**: Configure engine path, default model/scale/format, **post-downscale (`4x → 2x`)**, **JPG quality (`50–100%`)**, tile size, output folder, naming templates, skip-existing behavior, and UI density (`Comfortable` / `Compact`). All settings persist automatically to `userData/settings.json`.
 - **Live Progress, ETA & Per-Item Cancel**: Parses Real-ESRGAN NCNN stderr progress percentages, computes live ETA, and lets you cancel individual queued/running items without aborting the entire queue (or **Cancel All** via `Esc`).
-- **Polished Before/After Compare Viewer**: Smooth draggable split slider, `←` / `→` keyboard nudge (`Shift` for 10% steps), `Fit` and native `100%` zoom toggles, drag-to-pan when zoomed, side-by-side comparison mode, transparency checkerboard, and double-click `Fit` ↔ `100%`.
+- **Polished Before/After Compare Viewer**: Draggable split slider, `←` / `→` keyboard nudge (`Shift` for 10% steps), **Side-by-side** mode rendering before/after at identical displayed height with synced zoom & pan, `Fit` by default, native `100%` zoom, solid charcoal `#141311` background (checkerboard only when the image actually contains transparency), and double-click `Fit` ↔ `100%`.
 - **Persistent Queue**: Drag-and-drop rows to reorder, remove individual items, **Remove done**, and automatically persist/restore queue state across restarts (`userData/queue.json`).
 - **Output Naming Templates & Skip Existing**: Customize filenames with `{name}`, `{scale}`, `{model}`, `{format}` / `{ext}` (default `{name}_x{scale}_{model}`), with live preview and optional skip-existing toggle.
 - **Recent Jobs Panel**: Browse past runs with completion counts and click **Re-open** to reload a batch into the queue and preview.
