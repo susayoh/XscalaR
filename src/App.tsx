@@ -686,19 +686,39 @@ export default function App() {
 
           <div>
             <div className={labelCls}>Engine</div>
-            <div
-              className={`text-[10px] font-mono break-all my-1 ${engineExists ? 'text-[#6B9E78]' : 'text-amber-300'}`}
-            >
-              {settings.exePath ? basename(settings.exePath) : 'not configured'}
-            </div>
-            <div className="flex gap-1">
-              <button className={btn + ' flex-1 justify-center'} onClick={() => void handleDetectEngine()}>
-                Detect
-              </button>
-              <button className={btn + ' flex-1 justify-center'} onClick={() => setSettingsOpen(true)}>
-                Configure
-              </button>
-            </div>
+            {activeEngine === 'onnx' ? (
+              <>
+                <div className="text-[10px] font-mono break-all my-1 text-[#6B9E78]">
+                  ONNX Runtime · {settings.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}
+                </div>
+                <div className="text-[9.5px] font-mono text-[#6E6A63] mb-1">
+                  {activeOnnxStatus?.downloaded
+                    ? `Model ready (${formatBytes(activeOnnxStatus.bytes)})`
+                    : 'Auto-downloads on first run'}
+                </div>
+                <div className="flex gap-1">
+                  <button className={btn + ' flex-1 justify-center'} onClick={() => setSettingsOpen(true)}>
+                    Configure
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div
+                  className={`text-[10px] font-mono break-all my-1 ${engineExists ? 'text-[#6B9E78]' : 'text-amber-300'}`}
+                >
+                  {settings.exePath ? basename(settings.exePath) : 'not configured'}
+                </div>
+                <div className="flex gap-1">
+                  <button className={btn + ' flex-1 justify-center'} onClick={() => void handleDetectEngine()}>
+                    Detect
+                  </button>
+                  <button className={btn + ' flex-1 justify-center'} onClick={() => setSettingsOpen(true)}>
+                    Configure
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
           <div>
