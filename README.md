@@ -87,6 +87,18 @@ Models download on first use (or via **Settings → ONNX Models**) with resume s
 - **Custom `.onnx` models:** Open **Settings → ONNX Models → Add custom .onnx model…**, pick your file, select scale (`2x`/`3x`/`4x`), and it is copied and SHA-256 indexed inside `userData/models/onnx/`.
 - **Presets & retries:** **Quality** sets `tile 256 / overlap 32px`; **Fast** sets `tile 384 / overlap 16px`. On DirectML OOM or invalid/black output, failed tiles automatically retry at half tile size (`512 → 256 → 128 → 64`) before failing and preserving completed tiles for resume.
 
+### 4. Face & Eye Restore (GFPGAN v1.4 / CodeFormer)
+
+Enable **Protect / restore faces** in **Quick Preset** (works both globally under **All images** and per image under **This image**) or in **Settings → Face & Eye Restore** to run a dedicated face/eye restoration post-pass after **either** NCNN or ONNX upscaling. Models download on demand into `%APPDATA%\xscalar\models\face\` with SHA-256 verification:
+
+| Model | Role | Size | License | Source |
+| --- | --- | --- | --- | --- |
+| **YuNet (`2023mar`)** | 5-point landmark face detector & alignment | ~227 KB | MIT | `opencv/opencv_zoo` (GitHub) |
+| **GFPGAN v1.4** *(default)* | Natural eyes, skin & portrait restoration | ~324.5 MB | Apache-2.0 | `facefusion/models-3.0.0` (HF) |
+| **CodeFormer** | Fidelity-tunable restoration (`w`: `0` max restore → `1` max original) | ~359.5 MB | **S-Lab-1.0** (Non-commercial) | `facefusion/models-3.0.0` (HF) |
+
+- Detected faces are similarity-aligned to the canonical `512×512` FFHQ template, restored on DirectML (CPU fallback if unavailable), checked for `NaN`/black output, and cosine-feather-blended back with the **Strength** slider (`0–100%`). Images with no detected faces are left untouched.
+
 ## Usage
 
 - Drag images or folders into the window, click **Open images** / **Open folder**, press `Ctrl+O`, or paste an image from the clipboard with `Ctrl+V`.
@@ -123,4 +135,5 @@ npm run dist            # Build portable Windows exe via electron-builder
 - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al. (BSD-3-Clause). NCNN/Vulkan port based on Tencent ncnn.
 - [ONNX Runtime](https://onnxruntime.ai/) (`onnxruntime-node`, MIT) with DirectML execution provider, and [sharp](https://sharp.pixelplumbing.com/) (Apache-2.0) for image decode/encode.
 - ONNX models (downloaded on demand, never bundled): `4xPurePhoto-RealPLSKR` (CC-BY-SA-4.0, mirrored by `huggingworld/onnx-image-models`), `4x-UltraSharpV2` & `4x-UltraSharpV2_Lite` by Kim2091 (CC-BY-NC-SA-4.0, non-commercial), `4xNomos2_hq_dat2` by Phhofm (CC-BY-4.0).
+- Face restoration models (downloaded on demand, never bundled): YuNet (`opencv/opencv_zoo`, MIT), GFPGAN v1.4 (Apache-2.0, `facefusion/models-3.0.0`), CodeFormer (S-Lab-1.0, non-commercial, `facefusion/models-3.0.0`).
 - XscalaR: MIT License. Model binaries and the NCNN executable are **not** bundled in this repository.

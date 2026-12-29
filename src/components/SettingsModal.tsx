@@ -13,6 +13,13 @@ import {
 } from '../lib/engine';
 import type { Density, Format, Settings } from '../lib/engine';
 import {
+  ALL_FACE_MODELS,
+  clampCodeformerFidelity,
+  clampFaceStrength,
+  FACE_RESTORE_MODELS,
+} from '../lib/face-restore';
+import type { FaceRestoreModelId } from '../lib/face-restore';
+import {
   engineForModel,
   listAllModels,
   NCNN_MODELS,
@@ -38,6 +45,8 @@ interface SettingsModalProps {
   onnxModels: OnnxModelStatus[];
   installedNcnnIds: string[] | null;
   onnxDownload: OnnxDownloadProgress | null;
+  faceModels: OnnxModelStatus[];
+  faceDownload: OnnxDownloadProgress | null;
   onSave: (next: Settings) => void;
   onClose: () => void;
   onPickExe: () => void;
@@ -47,6 +56,9 @@ interface SettingsModalProps {
   onDownloadOnnx: (modelId: string) => void;
   onCancelOnnxDownload: () => void;
   onDeleteOnnx: (modelId: string) => void;
+  onDownloadFaceModel: (modelId: string) => void;
+  onCancelFaceDownload: () => void;
+  onDeleteFaceModel: (modelId: string) => void;
   onAddCustomOnnx: () => Promise<{ srcPath: string; fileName: string } | null>;
   onConfirmCustomOnnx: (srcPath: string, scale: 2 | 3 | 4, displayName: string) => Promise<void>;
   onPickOutputFolder: () => void;
@@ -69,6 +81,8 @@ export function SettingsModal({
   onnxModels,
   installedNcnnIds,
   onnxDownload,
+  faceModels,
+  faceDownload,
   onSave,
   onClose,
   onPickExe,
@@ -78,6 +92,9 @@ export function SettingsModal({
   onDownloadOnnx,
   onCancelOnnxDownload,
   onDeleteOnnx,
+  onDownloadFaceModel,
+  onCancelFaceDownload,
+  onDeleteFaceModel,
   onAddCustomOnnx,
   onConfirmCustomOnnx,
   onPickOutputFolder,
@@ -785,6 +802,156 @@ export function SettingsModal({
                   ))}
                 </div>
               )}
+            </div>
+          </section>
+
+          {/* Face & Eye Restore section */}
+          <section className={sectionCard}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={sectionTitle}>Face & Eye Restore (GFPGAN / CodeFormer)</span>
+              <span className="text-[10px] font-mono text-[#A6A29A]">userData/models/face/</span>
+            </div>
+
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.faceRestore}
+                onChange={(e) => onSave({ ...settings, faceRestore: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">
+                Run face & eye restoration pass after upscaling (works with both NCNN & ONNX)
+              </span>
+            </label>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[#A6A29A]">Default face model</label>
+                <select
+                  className={fieldCls}
+                  value={settings.faceRestoreModel}
+                  onChange={(e) => onSave({ ...settings, faceRestoreModel: e.target.value as FaceRestoreModelId })}
+                >
+                  {FACE_RESTORE_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                  <span>Blend strength</span>
+                  <span className="font-mono text-[#ECEAE4]">{Math.round(clampFaceStrength(settings.faceRestoreStrength) * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(clampFaceStrength(settings.faceRestoreStrength) * 100)}
+                  onChange={(e) => onSave({ ...settings, faceRestoreStrength: Number(e.target.value) / 100 })}
+                  className="w-full accent-[#D97757] cursor-pointer"
+                />
+              </div>
+            </div>
+
+            {settings.faceRestoreModel === 'codeformer' && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                  <span>CodeFormer fidelity (w) — higher preserves original eyes, lower restores more aggressively</span>
+                  <span className="font-mono text-[#ECEAE4]">{clampCodeformerFidelity(settings.codeformerFidelity).toFixed(2)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(clampCodeformerFidelity(settings.codeformerFidelity) * 100)}
+                  onChange={(e) => onSave({ ...settings, codeformerFidelity: Number(e.target.value) / 100 })}
+                  className="w-full accent-[#D97757] cursor-pointer"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5 pt-1">
+              {ALL_FACE_MODELS.map((spec) => {
+                const st = faceModels.find((x) => x.id === spec.id);
+                const isDl =
+                  faceDownload &&
+                  faceDownload.modelId === spec.id &&
+                  (faceDownload.stage === 'downloading' || faceDownload.stage === 'verifying');
+                return (
+                  <div key={spec.id} className="p-2.5 rounded-md border border-[#2A2824] bg-[#141311]">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <span className="text-xs font-medium text-[#ECEAE4]">{spec.displayName}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#22211E] border border-[#312F2B] text-[9px] font-mono text-[#A6A29A]">
+                            {spec.architecture}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[9px] font-mono ${
+                              spec.nonCommercial
+                                ? 'border-amber-400/40 bg-amber-400/10 text-amber-300'
+                                : 'border-[#312F2B] bg-[#22211E] text-[#A6A29A]'
+                            }`}
+                          >
+                            {spec.license}{spec.nonCommercial ? ' · NC' : ''}
+                          </span>
+                          {st?.downloaded && (
+                            <span className="px-1.5 py-0.5 rounded border border-[#6B9E78]/40 bg-[#6B9E78]/10 text-[9px] font-mono text-[#6B9E78]">
+                              {st.sha256Verified ? 'SHA-256 OK' : 'Downloaded'} · {formatBytes(st.bytes)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-[#6E6A63] mt-0.5">
+                          {spec.description}
+                          {spec.expectedBytes && !st?.downloaded ? ` (~${formatBytes(spec.expectedBytes)})` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isDl ? (
+                          <button className={btnCls} onClick={onCancelFaceDownload}>
+                            Cancel
+                          </button>
+                        ) : st?.downloaded ? (
+                          <button
+                            className={btnCls + ' hover:!text-rose-300 hover:!border-rose-400/40'}
+                            onClick={() => onDeleteFaceModel(spec.id)}
+                          >
+                            Delete
+                          </button>
+                        ) : (
+                          <button className={primaryBtnCls} onClick={() => onDownloadFaceModel(spec.id)}>
+                            Download
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {faceDownload && faceDownload.modelId === spec.id && (faceDownload.stage !== 'done' || isDl) && (
+                      <div className="mt-2 space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-mono text-[#A6A29A]">
+                          <span>{faceDownload.message || faceDownload.stage}</span>
+                          <span>
+                            {faceDownload.totalBytes
+                              ? `${formatBytes(faceDownload.receivedBytes)} / ${formatBytes(faceDownload.totalBytes)} (${faceDownload.percent}%)`
+                              : `${faceDownload.percent}%`}
+                          </span>
+                        </div>
+                        {isDl && (
+                          <div className="h-1.5 rounded-full bg-[#181715] overflow-hidden">
+                            <div
+                              className="h-full bg-[#D97757] transition-all duration-150"
+                              style={{ width: `${Math.max(4, Math.min(100, faceDownload.percent))}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </section>
 

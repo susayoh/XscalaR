@@ -16,6 +16,12 @@ import {
 } from './lib/engine';
 import type { Format, HistoryEntry, Settings } from './lib/engine';
 import {
+  clampCodeformerFidelity,
+  clampFaceStrength,
+  FACE_RESTORE_MODELS,
+} from './lib/face-restore';
+import type { FaceRestoreModelId } from './lib/face-restore';
+import {
   engineForModel,
   NCNN_MODELS,
   ONNX_MODELS,
@@ -57,6 +63,8 @@ export default function App() {
   const [onnxModels, setOnnxModels] = useState<OnnxModelStatus[]>([]);
   const [installedNcnnIds, setInstalledNcnnIds] = useState<string[] | null>(null);
   const [onnxDownload, setOnnxDownload] = useState<OnnxDownloadProgress | null>(null);
+  const [faceModels, setFaceModels] = useState<OnnxModelStatus[]>([]);
+  const [faceDownload, setFaceDownload] = useState<OnnxDownloadProgress | null>(null);
   const [editScope, setEditScope] = useState<'global' | 'item'>('global');
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -153,6 +161,7 @@ export default function App() {
     });
     void b.getHistory().then(setHistory);
     if (b.listOnnxModels) void b.listOnnxModels().then(setOnnxModels);
+    if (b.listFaceModels) void b.listFaceModels().then(setFaceModels);
     void b.getQueue().then((restored) => {
       hydratedQueueRef.current = true;
       if (restored.length) {
@@ -252,6 +261,15 @@ export default function App() {
         })
       : () => {};
 
+    const offFaceDownload = b.onFaceDownloadProgress
+      ? b.onFaceDownloadProgress((p) => {
+          setFaceDownload(p);
+          if (p.stage === 'done' && b.listFaceModels) {
+            void b.listFaceModels().then(setFaceModels);
+          }
+        })
+      : () => {};
+
     return () => {
       offLog();
       offJobStatus();
@@ -259,6 +277,7 @@ export default function App() {
       offQueueDone();
       offDownload();
       offOnnxDownload();
+      offFaceDownload();
     };
   }, [hydrateItemAssets, loadImageUrl, refreshEngineExists, showNotice]);
 
@@ -1137,6 +1156,83 @@ export default function App() {
           )}
 
           <div>
+            <div className={labelCls}>Face & Eye Restore</div>
+            <label className="flex items-center gap-2 mt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={activeCfg.faceRestore}
+                onChange={(e) => updateCfg({ faceRestore: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#ECEAE4]">Protect / restore faces</span>
+            </label>
+            {activeCfg.faceRestore && (
+              <div className="mt-1.5 space-y-1.5">
+                <select
+                  className={fieldCls + ' !py-1'}
+                  value={activeCfg.faceRestoreModel}
+                  onChange={(e) => updateCfg({ faceRestoreModel: e.target.value as FaceRestoreModelId })}
+                >
+                  {FACE_RESTORE_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <div className="space-y-0.5">
+                  <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                    <span>Strength</span>
+                    <span className="text-[#ECEAE4]">{Math.round(clampFaceStrength(activeCfg.faceRestoreStrength) * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(clampFaceStrength(activeCfg.faceRestoreStrength) * 100)}
+                    onChange={(e) => updateCfg({ faceRestoreStrength: Number(e.target.value) / 100 })}
+                    className="w-full accent-[#D97757] cursor-pointer"
+                  />
+                </div>
+                {activeCfg.faceRestoreModel === 'codeformer' && (
+                  <div className="space-y-0.5">
+                    <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                      <span>Fidelity (w)</span>
+                      <span className="text-[#ECEAE4]">{clampCodeformerFidelity(activeCfg.codeformerFidelity).toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={Math.round(clampCodeformerFidelity(activeCfg.codeformerFidelity) * 100)}
+                      onChange={(e) => updateCfg({ codeformerFidelity: Number(e.target.value) / 100 })}
+                      className="w-full accent-[#D97757] cursor-pointer"
+                    />
+                  </div>
+                )}
+                {faceDownload &&
+                  (faceDownload.stage === 'downloading' || faceDownload.stage === 'verifying') && (
+                    <div className="space-y-0.5">
+                      <div className="flex justify-between text-[9px] font-mono text-[#A6A29A]">
+                        <span>{faceDownload.stage === 'verifying' ? 'Verifying…' : `Downloading ${faceDownload.percent}%`}</span>
+                        <button
+                          onClick={() => void bridge()?.cancelFaceDownload?.()}
+                          className="text-amber-300 hover:underline cursor-pointer"
+                        >
+                          cancel
+                        </button>
+                      </div>
+                      <div className="h-1 rounded-full bg-[#141311] overflow-hidden">
+                        <div className="h-full bg-[#D97757]" style={{ width: `${Math.max(4, faceDownload.percent)}%` }} />
+                      </div>
+                    </div>
+                  )}
+              </div>
+            )}
+          </div>
+
+          <div>
             <div className={labelCls}>Output</div>
             <div className="text-[10px] font-mono text-[#A6A29A] break-all mt-1">
               {activeCfg.outputDir || 'same folder as input'}
@@ -1185,6 +1281,8 @@ export default function App() {
           onnxModels={onnxModels}
           installedNcnnIds={installedNcnnIds}
           onnxDownload={onnxDownload}
+          faceModels={faceModels}
+          faceDownload={faceDownload}
           onSave={save}
           onClose={() => setSettingsOpen(false)}
           onPickExe={() => void bridge()?.pickExe().then((p) => p && save({ ...settings, exePath: p }))}
@@ -1208,6 +1306,24 @@ export default function App() {
                 setOnnxModels(r.models);
                 setSettings(r.settings);
                 showNotice('ONNX model removed.');
+              });
+          }}
+          onDownloadFaceModel={(id) => {
+            void bridge()
+              ?.downloadFaceModel?.(id)
+              .then((r) => {
+                setFaceModels(r.models);
+                showNotice('Face restore model downloaded & verified.');
+              })
+              .catch((err) => showNotice(`Face download error: ${err instanceof Error ? err.message : err}`));
+          }}
+          onCancelFaceDownload={() => void bridge()?.cancelFaceDownload?.()}
+          onDeleteFaceModel={(id) => {
+            void bridge()
+              ?.deleteFaceModel?.(id)
+              .then((r) => {
+                setFaceModels(r.models);
+                showNotice('Face restore model removed.');
               });
           }}
           onAddCustomOnnx={async () => (await bridge()?.pickCustomOnnx?.()) ?? null}

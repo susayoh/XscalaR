@@ -232,6 +232,7 @@ export function QueueSidebar({
                             {it.configOverride?.model
                               ? ` · ${engineForModel(it.configOverride.model, customOnnxModels).toUpperCase()} · ${it.configOverride.model}`
                               : ''}
+                            {it.configOverride?.faceRestore ? ' · +face' : ''}
                           </span>
                         </div>
                       )}
