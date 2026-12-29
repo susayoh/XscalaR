@@ -1,24 +1,29 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
-import { ChildProcess, execFile } from 'child_process';
+import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
-  buildArgs,
   clampJpgQuality,
+  clampOverlap,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
   estimateEtaSeconds,
   HistoryEntry,
   isImagePath,
-  isProgressOnlyLine,
   Job,
   needsPostProcess,
   normalizeRestoredJobs,
-  parseProgress,
+  normalizeThreads,
   Settings,
 } from '../src/lib/engine';
 import { detectEngine, downloadEngine } from './engine-manager';
+import {
+  getImagePixelStats,
+  runEngineWithRetry,
+  upscaleWithOverlappedTiles,
+  validateImageFile,
+} from './tiler';
 
 let win: BrowserWindow | null = null;
 let current: ChildProcess | null = null;
@@ -173,13 +178,25 @@ async function encodeWebpFromPng(pngDataUrl: string, targetW: number, targetH: n
   return Buffer.from(base64, 'base64');
 }
 
-async function postProcessOutput(tempPngPath: string, finalOutputPath: string, settings: Settings): Promise<void> {
+async function postProcessOutput(
+  tempPngPath: string,
+  finalOutputPath: string,
+  settings: Settings,
+  alreadyDownscaled: boolean,
+): Promise<void> {
+  if (settings.format === 'png' && (alreadyDownscaled || !settings.postDownscale)) {
+    fs.mkdirSync(path.dirname(finalOutputPath), { recursive: true });
+    fs.copyFileSync(tempPngPath, finalOutputPath);
+    return;
+  }
+
   let img = nativeImage.createFromPath(tempPngPath);
   if (img.isEmpty()) {
     throw new Error('Failed to decode intermediate PNG for post-processing');
   }
   const size = img.getSize();
-  const target = settings.postDownscale ? downscaleHalfSize(size.width, size.height) : size;
+  const shouldDownscale = settings.postDownscale && !alreadyDownscaled;
+  const target = shouldDownscale ? downscaleHalfSize(size.width, size.height) : size;
 
   if (settings.format === 'webp') {
     const pngDataUrl = `data:image/png;base64,${fs.readFileSync(tempPngPath).toString('base64')}`;
@@ -188,7 +205,7 @@ async function postProcessOutput(tempPngPath: string, finalOutputPath: string, s
     return;
   }
 
-  if (settings.postDownscale) {
+  if (shouldDownscale) {
     img = img.resize({ width: target.width, height: target.height, quality: 'best' });
   }
 
@@ -203,7 +220,15 @@ async function postProcessOutput(tempPngPath: string, finalOutputPath: string, s
 async function runQueue(jobs: Job[], settings: Settings) {
   cancelledAll = false;
   cancelledJobIds.clear();
-  const usePost = needsPostProcess(settings);
+  const safeSettings: Settings = {
+    ...DEFAULT_SETTINGS,
+    ...settings,
+    threads: normalizeThreads(settings.threads),
+    tileOverlap: clampOverlap(settings.tileOverlap),
+    jpgQuality: clampJpgQuality(settings.jpgQuality),
+  };
+  const engineScale: 2 | 3 | 4 = safeSettings.postDownscale ? 4 : safeSettings.scale;
+  const usePost = needsPostProcess(safeSettings);
 
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
@@ -211,7 +236,7 @@ async function runQueue(jobs: Job[], settings: Settings) {
       continue;
     }
 
-    if (settings.skipExisting && fs.existsSync(job.output)) {
+    if (safeSettings.skipExisting && fs.existsSync(job.output)) {
       const outputStat = statImage(job.output);
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
       send('log', `SKIP (exists): ${job.output}`);
@@ -220,103 +245,82 @@ async function runQueue(jobs: Job[], settings: Settings) {
 
     currentJobId = job.id;
     const startedAt = Date.now();
-    let lastProgressEmit = 0;
-    let lastProgressVal = -1;
-    let stderrRemainder = '';
-    let stdoutRemainder = '';
-    const tempEngineOutput = usePost
+    const useTemp = usePost || safeSettings.overlappedTiling;
+    const tempEngineOutput = useTemp
       ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
       : job.output;
-    const args = buildArgs(
-      { input: job.input, output: tempEngineOutput },
-      settings,
-      usePost ? { format: 'png' } : undefined,
-    );
 
     send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined });
-    send('log', `$ ${settings.exePath} ${args.join(' ')}`);
 
-    const handleOutputChunk = (raw: string, isStderr: boolean) => {
-      const prev = isStderr ? stderrRemainder : stdoutRemainder;
-      const combined = prev + raw;
-      const parts = combined.split(/\r\n|\n|\r/);
-      const tail = parts.pop() ?? '';
-      if (isStderr) stderrRemainder = tail;
-      else stdoutRemainder = tail;
-
-      for (const piece of parts) {
-        const pct = parseProgress(piece);
-        if (pct !== null) {
-          const now = Date.now();
-          if (pct === 100 || Math.floor(pct) !== Math.floor(lastProgressVal) || now - lastProgressEmit >= 120) {
-            lastProgressVal = pct;
-            lastProgressEmit = now;
-            const elapsedMs = now - startedAt;
-            const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
-            send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs });
-          }
-        }
-        if (!isProgressOnlyLine(piece)) {
-          send('log', piece.trimEnd());
-        }
-      }
-
-      if (tail) {
-        const tailPct = parseProgress(tail);
-        if (tailPct !== null) {
-          const now = Date.now();
-          if (tailPct === 100 || Math.floor(tailPct) !== Math.floor(lastProgressVal) || now - lastProgressEmit >= 120) {
-            lastProgressVal = tailPct;
-            lastProgressEmit = now;
-            const elapsedMs = now - startedAt;
-            const etaSeconds = estimateEtaSeconds(tailPct, elapsedMs) ?? undefined;
-            send('job-status', { id: job.id, status: 'running', progress: tailPct, etaSeconds, elapsedMs });
-          }
-        }
-      }
+    const isCancelled = () => cancelledAll || cancelledJobIds.has(job.id);
+    const callbacks = {
+      onChild: (child: ChildProcess | null) => {
+        current = child;
+      },
+      onLog: (line: string) => send('log', line),
+      onProgress: (pct: number) => {
+        const elapsedMs = Date.now() - startedAt;
+        const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
+        send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs });
+      },
+      isCancelled,
     };
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
-      await new Promise<void>((resolve, reject) => {
-        const child = execFile(
-          settings.exePath,
-          args,
-          { windowsHide: true },
-          (err) => {
-            if (current === child) current = null;
-            if (cancelledAll || cancelledJobIds.has(job.id)) {
-              reject(new Error('cancelled'));
-            } else if (err) {
-              reject(err);
-            } else {
-              resolve();
-            }
-          },
-        );
-        current = child;
-        child.stdout?.on('data', (d) => handleOutputChunk(String(d), false));
-        child.stderr?.on('data', (d) => handleOutputChunk(String(d), true));
-      });
+      let alreadyDownscaled = false;
 
-      if (stderrRemainder && !isProgressOnlyLine(stderrRemainder)) send('log', stderrRemainder.trimEnd());
-      if (stdoutRemainder && !isProgressOnlyLine(stdoutRemainder)) send('log', stdoutRemainder.trimEnd());
+      if (safeSettings.overlappedTiling && !nativeImage.createFromPath(job.input).isEmpty()) {
+        const result = await upscaleWithOverlappedTiles(
+          job.input,
+          tempEngineOutput,
+          safeSettings,
+          engineScale,
+          callbacks,
+        );
+        alreadyDownscaled = Boolean(result.downscaledFrom);
+        if (result.usedTiling) {
+          send(
+            'log',
+            `Tiled run OK: ${result.tileCount} tiles, final tile=${result.usedTileSize}, retries=${result.retries}`,
+          );
+        }
+      } else {
+        const inputStats = getImagePixelStats(job.input);
+        const res = await runEngineWithRetry(
+          job.input,
+          tempEngineOutput,
+          safeSettings,
+          { scale: engineScale, format: useTemp ? 'png' : safeSettings.format },
+          callbacks,
+          inputStats,
+        );
+        if (res.retries > 0) {
+          send('log', `Succeeded after ${res.retries} VRAM retry(s) at tile=${res.usedTileSize}`);
+        }
+      }
 
       if (!fs.existsSync(tempEngineOutput)) {
         throw new Error('Engine finished but output file was not created');
       }
 
-      if (usePost) {
+      if (useTemp) {
         const notes: string[] = [];
-        if (settings.postDownscale) notes.push('4x→2x downscale');
-        if (settings.format === 'jpg') notes.push(`JPG quality ${clampJpgQuality(settings.jpgQuality)}%`);
-        send('log', `Post-processing (${notes.join(', ')}) → ${job.output}`);
-        await postProcessOutput(tempEngineOutput, job.output, settings);
+        if (safeSettings.postDownscale && !alreadyDownscaled) notes.push('4x→2x downscale');
+        if (safeSettings.format === 'jpg') notes.push(`JPG quality ${safeSettings.jpgQuality}%`);
+        if (notes.length) {
+          send('log', `Post-processing (${notes.join(', ')}) → ${job.output}`);
+        }
+        await postProcessOutput(tempEngineOutput, job.output, safeSettings, alreadyDownscaled);
       }
 
       if (!fs.existsSync(job.output)) {
         throw new Error('Post-processing finished but output file was not created');
       }
+
+      // Final validation on actual written output file (catches any encoder/GPU corruption)
+      const finalInputStats = getImagePixelStats(job.input);
+      validateImageFile(job.output, finalInputStats);
 
       const elapsedMs = Date.now() - startedAt;
       send('job-status', {
@@ -328,7 +332,7 @@ async function runQueue(jobs: Job[], settings: Settings) {
         outputStat: statImage(job.output),
       });
     } catch (e) {
-      const wasCancelled = cancelledAll || cancelledJobIds.has(job.id);
+      const wasCancelled = isCancelled();
       const msg = e instanceof Error ? e.message : String(e);
       send('job-status', {
         id: job.id,
@@ -344,7 +348,7 @@ async function runQueue(jobs: Job[], settings: Settings) {
         send('log', `ERROR ${job.input}: ${msg}`);
       }
     } finally {
-      if (usePost) {
+      if (useTemp) {
         fs.rmSync(tempEngineOutput, { force: true });
       }
       currentJobId = null;
@@ -381,6 +385,8 @@ app.whenReady().then(() => {
       ...DEFAULT_SETTINGS,
       ...s,
       jpgQuality: clampJpgQuality(s.jpgQuality),
+      tileOverlap: clampOverlap(s.tileOverlap),
+      threads: normalizeThreads(s.threads),
     };
     writeJson(settingsFile(), merged);
     return merged;

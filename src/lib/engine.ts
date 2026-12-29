@@ -11,6 +11,10 @@ export const NAME_TEMPLATE_PRESETS = [
   '{name}',
 ] as const;
 
+export const TILE_PRESETS = [0, 64, 100, 128, 200, 256, 512] as const;
+export const OVERLAP_PRESETS = [64, 96, 128] as const;
+export const THREAD_PRESETS = ['1:1:1', '1:2:2', '2:2:2', '4:4:4'] as const;
+
 export interface Settings {
   exePath: string;
   model: Model;
@@ -23,6 +27,10 @@ export interface Settings {
   density: Density;
   postDownscale: boolean;
   jpgQuality: number;
+  tta: boolean;
+  threads: string;
+  overlappedTiling: boolean;
+  tileOverlap: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -31,13 +39,189 @@ export const DEFAULT_SETTINGS: Settings = {
   scale: 4,
   format: 'png',
   outputDir: '',
-  tileSize: 0,
+  tileSize: 128,
   nameTemplate: DEFAULT_NAME_TEMPLATE,
   skipExisting: false,
   density: 'comfortable',
   postDownscale: false,
   jpgQuality: 92,
+  tta: false,
+  threads: '1:1:1',
+  overlappedTiling: true,
+  tileOverlap: 96,
 };
+
+export function normalizeThreads(threads?: string): string {
+  const trimmed = (threads || '').trim();
+  return /^\d+:\d+:\d+$/.test(trimmed) ? trimmed : DEFAULT_SETTINGS.threads;
+}
+
+export function clampOverlap(overlap: number): number {
+  if (!Number.isFinite(overlap)) return DEFAULT_SETTINGS.tileOverlap;
+  return Math.max(64, Math.min(128, Math.round(overlap)));
+}
+
+export interface TileSpec {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  overlapLeft: number;
+  overlapTop: number;
+  overlapRight: number;
+  overlapBottom: number;
+}
+
+export function computeTileGrid(
+  imgWidth: number,
+  imgHeight: number,
+  cropSize: number,
+  overlap: number,
+): TileSpec[] {
+  const safeW = Math.max(1, Math.round(imgWidth));
+  const safeH = Math.max(1, Math.round(imgHeight));
+  const safeOverlap = clampOverlap(overlap);
+  const safeCrop = Math.max(safeOverlap + 64, Math.round(cropSize));
+
+  if (safeW <= safeCrop && safeH <= safeCrop) {
+    return [
+      {
+        col: 0,
+        row: 0,
+        x: 0,
+        y: 0,
+        width: safeW,
+        height: safeH,
+        overlapLeft: 0,
+        overlapTop: 0,
+        overlapRight: 0,
+        overlapBottom: 0,
+      },
+    ];
+  }
+
+  const buildStarts = (total: number): number[] => {
+    if (total <= safeCrop) return [0];
+    const stride = safeCrop - safeOverlap;
+    const starts: number[] = [];
+    let pos = 0;
+    while (pos + safeCrop < total) {
+      starts.push(pos);
+      pos += stride;
+    }
+    const last = Math.max(0, total - safeCrop);
+    if (starts[starts.length - 1] !== last) starts.push(last);
+    return starts;
+  };
+
+  const xs = buildStarts(safeW);
+  const ys = buildStarts(safeH);
+  const tiles: TileSpec[] = [];
+
+  for (let row = 0; row < ys.length; row++) {
+    const y = ys[row];
+    const h = Math.min(safeCrop, safeH - y);
+    const prevBottom = row > 0 ? ys[row - 1] + Math.min(safeCrop, safeH - ys[row - 1]) : 0;
+    const nextTop = row < ys.length - 1 ? ys[row + 1] : y + h;
+    for (let col = 0; col < xs.length; col++) {
+      const x = xs[col];
+      const w = Math.min(safeCrop, safeW - x);
+      const prevRight = col > 0 ? xs[col - 1] + Math.min(safeCrop, safeW - xs[col - 1]) : 0;
+      const nextLeft = col < xs.length - 1 ? xs[col + 1] : x + w;
+      tiles.push({
+        col,
+        row,
+        x,
+        y,
+        width: w,
+        height: h,
+        overlapLeft: col > 0 ? Math.max(0, prevRight - x) : 0,
+        overlapTop: row > 0 ? Math.max(0, prevBottom - y) : 0,
+        overlapRight: col < xs.length - 1 ? Math.max(0, x + w - nextLeft) : 0,
+        overlapBottom: row < ys.length - 1 ? Math.max(0, y + h - nextTop) : 0,
+      });
+    }
+  }
+
+  return tiles;
+}
+
+/** Cosine-eased feather weight in [0, 1] across an overlap strip. */
+export function featherAlpha(distance: number, overlapSize: number): number {
+  if (overlapSize <= 0) return 1;
+  const t = Math.max(0, Math.min(1, (distance + 0.5) / overlapSize));
+  return 0.5 - 0.5 * Math.cos(Math.PI * t);
+}
+
+const VULKAN_ERROR_RE =
+  /vkAllocateMemory\s+failed|vkQueueSubmit\s+failed|vkWaitForFences\s+failed|out\s+of\s+device\s+memory|vulkan\s+error|failed\s+to\s+allocate/i;
+
+export function detectVulkanError(text: string): string | null {
+  const match = text.match(VULKAN_ERROR_RE);
+  return match ? match[0] : null;
+}
+
+export function nextFallbackTileSize(currentTileSize: number): number | null {
+  if (currentTileSize === 0) return 256;
+  if (currentTileSize > 256) return 256;
+  if (currentTileSize > 128) return 128;
+  if (currentTileSize > 64) return 64;
+  if (currentTileSize > 32) return 32;
+  return null;
+}
+
+export interface PixelStats {
+  meanLuma: number;
+  stdLuma: number;
+  allTransparent: boolean;
+}
+
+export function computePixelStats(pixels: Uint8Array | Buffer, format: 'rgba' | 'bgra' = 'rgba'): PixelStats {
+  const count = Math.floor(pixels.length / 4);
+  if (count <= 0) return { meanLuma: 0, stdLuma: 0, allTransparent: true };
+  const stride = Math.max(1, Math.floor(count / 8192));
+  let sum = 0;
+  let sumSq = 0;
+  let samples = 0;
+  let opaqueFound = false;
+
+  for (let i = 0; i < count; i += stride) {
+    const o = i * 4;
+    const r = format === 'bgra' ? pixels[o + 2] : pixels[o];
+    const g = pixels[o + 1];
+    const b = format === 'bgra' ? pixels[o] : pixels[o + 2];
+    const a = pixels[o + 3];
+    if (a > 0) opaqueFound = true;
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    sum += luma;
+    sumSq += luma * luma;
+    samples++;
+  }
+
+  const meanLuma = sum / Math.max(1, samples);
+  const variance = Math.max(0, sumSq / Math.max(1, samples) - meanLuma * meanLuma);
+  return {
+    meanLuma,
+    stdLuma: Math.sqrt(variance),
+    allTransparent: !opaqueFound,
+  };
+}
+
+export function validateOutputStats(output: PixelStats, input?: PixelStats | null): string | null {
+  if (output.allTransparent && (!input || !input.allTransparent)) {
+    return 'Output image is completely transparent (possible GPU failure).';
+  }
+  const inputHasContrast = !input || input.stdLuma > 10;
+  if (output.meanLuma < 6 && output.stdLuma < 6 && (!input || input.meanLuma > 15)) {
+    return `Near-black output detected (mean luminance ${output.meanLuma.toFixed(1)}, std ${output.stdLuma.toFixed(1)}).`;
+  }
+  if (output.stdLuma < 2.5 && inputHasContrast) {
+    return `Near-uniform grey/flat output detected (mean luminance ${output.meanLuma.toFixed(1)}, std ${output.stdLuma.toFixed(1)}).`;
+  }
+  return null;
+}
 
 export function clampJpgQuality(q: number): number {
   if (!Number.isFinite(q)) return DEFAULT_SETTINGS.jpgQuality;
@@ -150,12 +334,28 @@ export function outputPath(
 export function buildArgs(
   job: Pick<Job, 'input' | 'output'>,
   s: Settings,
-  overrides?: { scale?: 2 | 3 | 4; format?: Format },
+  overrides?: { scale?: 2 | 3 | 4; format?: Format; tileSize?: number; threads?: string },
 ): string[] {
   const runScale = overrides?.scale ?? (s.postDownscale ? 4 : s.scale);
   const runFormat = overrides?.format ?? s.format;
-  const args = ['-i', job.input, '-o', job.output, '-n', s.model, '-s', String(runScale), '-f', runFormat];
-  if (s.tileSize > 0) args.push('-t', String(s.tileSize));
+  const runTile = overrides?.tileSize ?? s.tileSize;
+  const runThreads = normalizeThreads(overrides?.threads ?? s.threads);
+  const args = [
+    '-i',
+    job.input,
+    '-o',
+    job.output,
+    '-n',
+    s.model,
+    '-s',
+    String(runScale),
+    '-f',
+    runFormat,
+    '-j',
+    runThreads,
+  ];
+  if (runTile > 0) args.push('-t', String(runTile));
+  if (s.tta) args.push('-x');
   return args;
 }
 
