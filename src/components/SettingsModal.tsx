@@ -36,6 +36,7 @@ interface SettingsModalProps {
   downloadProgress: EngineDownloadProgress | null;
   downloading: boolean;
   onnxModels: OnnxModelStatus[];
+  installedNcnnIds: string[] | null;
   onnxDownload: OnnxDownloadProgress | null;
   onSave: (next: Settings) => void;
   onClose: () => void;
@@ -66,6 +67,7 @@ export function SettingsModal({
   downloadProgress,
   downloading,
   onnxModels,
+  installedNcnnIds,
   onnxDownload,
   onSave,
   onClose,
@@ -87,6 +89,10 @@ export function SettingsModal({
   const selectedSpec = resolveModel(settings.model, settings.customOnnxModels || []);
   const selectedEngine = engineForModel(settings.model, settings.customOnnxModels || []);
   const allOnnxSpecs = listAllModels(settings.customOnnxModels || []).filter((m) => m.engine === 'onnx');
+  const visibleNcnnModels =
+    installedNcnnIds === null
+      ? NCNN_MODELS
+      : NCNN_MODELS.filter((m) => installedNcnnIds.includes(m.id) || m.id === settings.model);
 
   const runDetect = async () => {
     setDetecting(true);
@@ -264,11 +270,14 @@ export function SettingsModal({
                     ))}
                   </optgroup>
                   <optgroup label="NCNN / Vulkan">
-                    {NCNN_MODELS.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        [NCNN] {m.displayName}
-                      </option>
-                    ))}
+                    {visibleNcnnModels.map((m) => {
+                      const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                      return (
+                        <option key={m.id} value={m.id} disabled={missing}>
+                          [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                        </option>
+                      );
+                    })}
                   </optgroup>
                 </select>
                 {selectedSpec && (
@@ -278,6 +287,16 @@ export function SettingsModal({
                       {selectedSpec.license}{selectedSpec.nonCommercial ? ' (Non-commercial)' : ''}
                     </span>{' '}
                     — {selectedSpec.description}
+                  </p>
+                )}
+                {selectedSpec?.slowWarning && (
+                  <p className="text-[10px] font-mono text-amber-300">
+                    ⚠ {selectedSpec.slowWarning}
+                  </p>
+                )}
+                {selectedEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(settings.model) && (
+                  <p className="text-[10px] font-mono text-amber-300">
+                    ⚠ Not found in engine models/ folder. Pick an installed model.
                   </p>
                 )}
               </div>
@@ -695,6 +714,11 @@ export function SettingsModal({
                             {spec.description}
                             {spec.expectedBytes && !st?.downloaded ? ` (~${formatBytes(spec.expectedBytes)})` : ''}
                           </div>
+                          {spec.slowWarning && (
+                            <div className="text-[9.5px] font-mono text-amber-300 mt-0.5">
+                              ⚠ {spec.slowWarning}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">

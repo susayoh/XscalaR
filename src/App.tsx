@@ -51,6 +51,7 @@ export default function App() {
   const [downloadProgress, setDownloadProgress] = useState<EngineDownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [onnxModels, setOnnxModels] = useState<OnnxModelStatus[]>([]);
+  const [installedNcnnIds, setInstalledNcnnIds] = useState<string[] | null>(null);
   const [onnxDownload, setOnnxDownload] = useState<OnnxDownloadProgress | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -74,10 +75,16 @@ export default function App() {
     const b = bridge();
     if (!b || !exePath) {
       setEngineExists(false);
+      setInstalledNcnnIds(null);
       return false;
     }
     const ok = await b.fileExists(exePath);
     setEngineExists(ok);
+    if (ok && b.listNcnnModels) {
+      void b.listNcnnModels(exePath).then(setInstalledNcnnIds);
+    } else {
+      setInstalledNcnnIds(null);
+    }
     return ok;
   }, []);
 
@@ -394,6 +401,7 @@ export default function App() {
       const res = await b.downloadEngine();
       setSettings(res.settings);
       setEngineExists(true);
+      if (b.listNcnnModels) void b.listNcnnModels(res.exePath).then(setInstalledNcnnIds);
       showNotice('Real-ESRGAN engine downloaded and ready.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -485,6 +493,11 @@ export default function App() {
   const sel = useMemo(() => items.find((i) => i.id === selected) || items[0] || null, [items, selected]);
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
   const compact = settings.density === 'compact';
+
+  const visibleNcnnModels = useMemo(() => {
+    if (installedNcnnIds === null) return NCNN_MODELS;
+    return NCNN_MODELS.filter((m) => installedNcnnIds.includes(m.id) || m.id === settings.model);
+  }, [installedNcnnIds, settings.model]);
 
   const activeEngine = engineForModel(settings.model, settings.customOnnxModels || []);
   const activeModelSpec = resolveModel(settings.model, settings.customOnnxModels || []);
@@ -708,11 +721,14 @@ export default function App() {
                 ))}
               </optgroup>
               <optgroup label="NCNN / Vulkan">
-                {NCNN_MODELS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    [NCNN] {m.displayName}
-                  </option>
-                ))}
+                {visibleNcnnModels.map((m) => {
+                  const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                  return (
+                    <option key={m.id} value={m.id} disabled={missing}>
+                      [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                    </option>
+                  );
+                })}
               </optgroup>
             </select>
             {activeModelSpec && (
@@ -721,6 +737,16 @@ export default function App() {
                 <span className={activeModelSpec.nonCommercial ? 'text-amber-300' : 'text-[#A6A29A]'}>
                   {activeModelSpec.license}
                 </span>
+              </div>
+            )}
+            {activeModelSpec?.slowWarning && (
+              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
+                ⚠ {activeModelSpec.slowWarning}
+              </div>
+            )}
+            {activeEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(settings.model) && (
+              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
+                ⚠ Model files missing from engine models/ folder. Pick an installed model.
               </div>
             )}
             {activeEngine === 'onnx' && activeModelSpec && !activeOnnxStatus?.downloaded && (
@@ -1013,6 +1039,7 @@ export default function App() {
           downloadProgress={downloadProgress}
           downloading={downloading}
           onnxModels={onnxModels}
+          installedNcnnIds={installedNcnnIds}
           onnxDownload={onnxDownload}
           onSave={save}
           onClose={() => setSettingsOpen(false)}

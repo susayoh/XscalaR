@@ -22,7 +22,7 @@ import {
   resolveEffectiveTileSize,
   Settings,
 } from '../src/lib/engine';
-import { engineForModel, resolveModel } from '../src/lib/models';
+import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
 import {
   deleteOnnxModel,
@@ -632,6 +632,17 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:cancel-download', () => {
     downloadAbort?.abort();
     return true;
+  });
+
+  ipcMain.handle('ncnn:list-models', (_e, exeOverride?: string) => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const exePath = typeof exeOverride === 'string' && exeOverride ? exeOverride : s.exePath;
+    if (!exePath) return null;
+    const modelsDir = path.join(path.dirname(exePath), 'models');
+    if (!fs.existsSync(modelsDir)) return null;
+    return NCNN_MODELS.filter(
+      (m) => fs.existsSync(path.join(modelsDir, `${m.id}.param`)) && fs.existsSync(path.join(modelsDir, `${m.id}.bin`)),
+    ).map((m) => m.id);
   });
 
   ipcMain.handle('onnx:list-models', () => {

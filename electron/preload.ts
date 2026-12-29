@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('xscalar', {
   detectEngine: () => ipcRenderer.invoke('engine:detect'),
   downloadEngine: () => ipcRenderer.invoke('engine:download'),
   cancelEngineDownload: () => ipcRenderer.invoke('engine:cancel-download'),
+  listNcnnModels: (exePath?: string) => ipcRenderer.invoke('ncnn:list-models', exePath),
   listOnnxModels: () => ipcRenderer.invoke('onnx:list-models'),
   downloadOnnxModel: (modelId: string) => ipcRenderer.invoke('onnx:download-model', modelId),
   cancelOnnxDownload: () => ipcRenderer.invoke('onnx:cancel-download'),

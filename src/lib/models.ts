@@ -21,6 +21,7 @@ export interface ModelSpec {
   sha256?: string;
   isCustom?: boolean;
   customPath?: string;
+  slowWarning?: string;
 }
 
 export const ONNX_TILE_OPTIONS = [128, 192, 256, 384, 512] as const;
@@ -178,11 +179,14 @@ export const ONNX_MODELS: readonly ModelSpec[] = [
     description: 'High-detail transformer upscaler, slower & heavier VRAM (Non-commercial)',
     precision: 'fp32',
     opset: 17,
+    inputName: 'input',
+    outputName: 'output',
     fileName: '4x-UltraSharpV2_fp32_op17.onnx',
     downloadUrl: 'https://huggingface.co/Kim2091/UltraSharpV2/resolve/main/4x-UltraSharpV2_fp32_op17.onnx',
     sourceLabel: 'Kim2091/UltraSharpV2 (HF)',
     expectedBytes: 51800517,
     sha256: '6c0201e3403745f39a9aa5273c50ed084cf6c4af5a71a4654c30252cf19bf0a5',
+    slowWarning: 'Very slow on 4GB GPUs (~2.5 min per 256×256 tile)',
   },
   {
     id: '4xNomos2_hq_dat2',
@@ -193,10 +197,13 @@ export const ONNX_MODELS: readonly ModelSpec[] = [
     license: 'CC-BY-4.0',
     description: 'Clean, non-degraded high-fidelity photography transformer upscaler',
     precision: 'fp32',
+    inputName: 'input',
+    outputName: 'output',
     fileName: '4xNomos2_hq_dat2_fp32.onnx',
     downloadUrl: 'https://github.com/Phhofm/models/releases/download/4xNomos2_hq_dat2/4xNomos2_hq_dat2_fp32.onnx',
     sourceLabel: 'Phhofm/models (GitHub Release)',
     expectedBytes: 52855546,
+    slowWarning: 'Very slow on 4GB GPUs (~2.5 min per 256×256 tile)',
   },
 ] as const;
 

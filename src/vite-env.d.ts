@@ -63,6 +63,7 @@ export interface XscalarBridge {
   detectEngine(): Promise<EngineDetectionResult>;
   downloadEngine(): Promise<{ exePath: string; settings: Settings }>;
   cancelEngineDownload(): Promise<boolean>;
+  listNcnnModels?(exePath?: string): Promise<string[] | null>;
   listOnnxModels?(): Promise<OnnxModelStatus[]>;
   downloadOnnxModel?(modelId: string): Promise<{ filePath: string; models: OnnxModelStatus[] }>;
   cancelOnnxDownload?(): Promise<boolean>;
