@@ -7,7 +7,7 @@ interface CompareViewerProps {
   afterSrc?: string;
   beforeStat?: ImageStat;
   afterStat?: ImageStat;
-  scale: number;
+  scaleLabel: string;
   status?: string;
   compact?: boolean;
   onCopyOutput?: () => void;
@@ -20,12 +20,48 @@ const btnCls =
 const activeBtnCls =
   'inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#D97757] bg-[#D97757]/15 border border-[#D97757]/60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer';
 
+function detectImageTransparency(src: string): Promise<boolean> {
+  if (!src || /^data:image\/jpe?g/i.test(src)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 256;
+        const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          resolve(false);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] < 255) {
+            resolve(true);
+            return;
+          }
+        }
+        resolve(false);
+      } catch {
+        resolve(false);
+      }
+    };
+    img.onerror = () => resolve(false);
+    img.src = src;
+  });
+}
+
 export function CompareViewer({
   beforeSrc,
   afterSrc,
   beforeStat,
   afterStat,
-  scale,
+  scaleLabel,
   status,
   compact,
   onCopyOutput,
@@ -38,7 +74,9 @@ export function CompareViewer({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
-  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
+  const [beforeNatural, setBeforeNatural] = useState<{ w: number; h: number } | null>(null);
+  const [afterNatural, setAfterNatural] = useState<{ w: number; h: number } | null>(null);
+  const [hasTransparency, setHasTransparency] = useState(false);
   const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 800, h: 600 });
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -57,24 +95,65 @@ export function CompareViewer({
     return () => ro.disconnect();
   }, []);
 
-  // Reset pan when switching images or returning to fit
+  // Reset zoom/pan cleanly when changing images
   useEffect(() => {
     setPan({ x: 0, y: 0 });
     setZoomMode('fit');
     setZoom(1);
-    setNaturalSize(null);
+    setBeforeNatural(null);
+    setAfterNatural(null);
   }, [beforeSrc, afterSrc]);
 
-  const imgW = naturalSize?.w || afterStat?.width || beforeStat?.width || 800;
-  const imgH = naturalSize?.h || afterStat?.height || beforeStat?.height || 600;
+  // Only show checkerboard if either image actually contains transparent pixels
+  useEffect(() => {
+    let cancelled = false;
+    const sources = [beforeSrc, afterSrc].filter((s): s is string => Boolean(s));
+    if (!sources.length) {
+      setHasTransparency(false);
+      return;
+    }
+    void Promise.all(sources.map(detectImageTransparency)).then((results) => {
+      if (!cancelled) setHasTransparency(results.some(Boolean));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [beforeSrc, afterSrc]);
 
-  const fitScale = Math.min(
-    1,
-    Math.max(0.05, (viewport.w - 40) / Math.max(1, imgW)),
-    Math.max(0.05, (viewport.h - 40) / Math.max(1, imgH)),
-  );
+  const refBeforeW = beforeNatural?.w || beforeStat?.width || 800;
+  const refBeforeH = beforeNatural?.h || beforeStat?.height || 600;
+  const refAfterW = afterNatural?.w || afterStat?.width || refBeforeW;
+  const refAfterH = afterNatural?.h || afterStat?.height || refBeforeH;
+
+  // Base reference height: after image when present, otherwise before image
+  const baseH = afterSrc ? refAfterH : refBeforeH;
+  const beforeAspect = refBeforeW / Math.max(1, refBeforeH);
+  const afterAspect = refAfterW / Math.max(1, refAfterH);
+
+  // In side-by-side mode, both images share the exact same base height so displayed heights match identically
+  const baseBeforeW = afterSrc ? baseH * beforeAspect : refBeforeW;
+  const baseAfterW = baseH * afterAspect;
+  const sideGap = 16;
+  const sideLabelReserve = 28;
+
+  const fitScale =
+    sideBySide && afterSrc
+      ? Math.min(
+          1,
+          Math.max(0.05, (viewport.w - 48 - sideGap) / Math.max(1, baseBeforeW + baseAfterW)),
+          Math.max(0.05, (viewport.h - 48 - sideLabelReserve) / Math.max(1, baseH)),
+        )
+      : Math.min(
+          1,
+          Math.max(0.05, (viewport.w - 48) / Math.max(1, afterSrc ? baseAfterW : baseBeforeW)),
+          Math.max(0.05, (viewport.h - 48) / Math.max(1, baseH)),
+        );
 
   const effectiveZoom = zoomMode === 'fit' ? fitScale : zoomMode === 'actual' ? 1 : zoom;
+
+  const renderH = Math.max(1, Math.round(baseH * effectiveZoom));
+  const renderBeforeW = Math.max(1, Math.round(baseBeforeW * effectiveZoom));
+  const renderAfterW = Math.max(1, Math.round(baseAfterW * effectiveZoom));
 
   const setFit = useCallback(() => {
     setZoomMode('fit');
@@ -98,7 +177,7 @@ export function CompareViewer({
     [fitScale, zoomMode],
   );
 
-  // Keyboard arrows for slider nudge (ignores when typing in inputs)
+  // Keyboard arrows nudge the slider (ignored when focused in form inputs)
   useEffect(() => {
     if (!afterSrc || sideBySide) return;
     const onKey = (e: KeyboardEvent) => {
@@ -152,13 +231,16 @@ export function CompareViewer({
 
   const canPan = zoomMode !== 'fit' || effectiveZoom > fitScale + 0.01;
 
+  const beginPan = (e: React.PointerEvent) => {
+    e.preventDefault();
+    setIsPanning(true);
+    panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+  };
+
   const onStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!afterSrc || sideBySide) return;
-    // Middle mouse or Shift+drag always pans; otherwise when zoomed in, drag pans (handle drags split).
     if (e.button === 1 || (canPan && e.button === 0)) {
-      e.preventDefault();
-      setIsPanning(true);
-      panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+      beginPan(e);
       return;
     }
     if (e.button === 0) {
@@ -170,9 +252,7 @@ export function CompareViewer({
 
   const onContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!canPan || e.target !== containerRef.current) return;
-    e.preventDefault();
-    setIsPanning(true);
-    panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+    beginPan(e);
   };
 
   const onWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -189,15 +269,10 @@ export function CompareViewer({
     setIsDraggingSplit(true);
   };
 
-  const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    const img = e.currentTarget;
-    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
-    }
-  };
-
   const isCompleted = status === 'done' || status === 'skipped';
   const zoomLabel = zoomMode === 'fit' ? `Fit (${Math.round(effectiveZoom * 100)}%)` : `${Math.round(effectiveZoom * 100)}%`;
+  const beforeDim = beforeStat?.width ? `${beforeStat.width}×${beforeStat.height}` : beforeNatural ? `${beforeNatural.w}×${beforeNatural.h}` : '';
+  const afterDim = afterStat?.width ? `${afterStat.width}×${afterStat.height}` : afterNatural ? `${afterNatural.w}×${afterNatural.h}` : '';
 
   return (
     <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -210,7 +285,11 @@ export function CompareViewer({
         <button
           className={!sideBySide && afterSrc ? activeBtnCls : btnCls}
           disabled={!afterSrc}
-          onClick={() => setSideBySide(false)}
+          onClick={() => {
+            setSideBySide(false);
+            setPan({ x: 0, y: 0 });
+            setZoomMode('fit');
+          }}
           title="Before/after slider (use ← → arrow keys)"
         >
           Slider
@@ -218,8 +297,12 @@ export function CompareViewer({
         <button
           className={sideBySide && afterSrc ? activeBtnCls : btnCls}
           disabled={!afterSrc}
-          onClick={() => setSideBySide(true)}
-          title="Show before and after side by side"
+          onClick={() => {
+            setSideBySide(true);
+            setPan({ x: 0, y: 0 });
+            setZoomMode('fit');
+          }}
+          title="Show before and after side by side at identical height"
         >
           Side by side
         </button>
@@ -235,20 +318,17 @@ export function CompareViewer({
         <button className={btnCls} disabled={!beforeSrc} onClick={() => zoomBy(1 / 1.25)} title="Zoom out">
           −
         </button>
-        <span className="text-[10px] font-mono text-[#A6A29A] min-w-[56px] text-center whitespace-nowrap shrink-0">{zoomLabel}</span>
+        <span className="text-[10px] font-mono text-[#A6A29A] min-w-[56px] text-center whitespace-nowrap shrink-0">
+          {zoomLabel}
+        </span>
         <button className={btnCls} disabled={!beforeSrc} onClick={() => zoomBy(1.25)} title="Zoom in">
           +
         </button>
 
-        {beforeStat?.width && (
-          <span className="text-[10px] font-mono text-[#A6A29A] ml-1 whitespace-nowrap hidden 2xl:inline shrink-0">
-            {beforeStat.width}×{beforeStat.height}
-          </span>
-        )}
-        {afterStat?.width && (
+        {afterDim && (
           <span className="text-[10px] font-mono text-[#6B9E78] ml-1 whitespace-nowrap shrink-0">
-            {beforeStat?.width ? `${beforeStat.width}×${beforeStat.height} → ` : '→ '}
-            {afterStat.width}×{afterStat.height} · {formatBytes(afterStat.bytes)}
+            {beforeDim ? `${beforeDim} → ` : '→ '}
+            {afterDim} · {formatBytes(afterStat?.bytes)}
           </span>
         )}
 
@@ -275,9 +355,9 @@ export function CompareViewer({
           if (zoomMode === 'fit') setActual();
           else setFit();
         }}
-        className={`relative flex-1 overflow-hidden checker-bg flex items-center justify-center min-h-0 select-none ${
-          isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : ''
-        }`}
+        className={`relative flex-1 overflow-hidden flex items-center justify-center min-h-0 select-none ${
+          hasTransparency ? 'checker-bg' : 'bg-[#141311]'
+        } ${isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : ''}`}
       >
         {!beforeSrc && (
           <div className="text-center px-6 space-y-2">
@@ -288,48 +368,92 @@ export function CompareViewer({
           </div>
         )}
 
-        {beforeSrc && (sideBySide || !afterSrc) && (
+        {/* Single before image (not yet upscaled) */}
+        {beforeSrc && !afterSrc && (
           <div
-            style={{
-              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoomMode === 'fit' ? 1 : effectiveZoom})`,
-              transformOrigin: 'center center',
-            }}
-            className="flex gap-3 items-start justify-center p-4"
             onPointerDown={(e) => {
-              if (!canPan) return;
-              e.preventDefault();
-              setIsPanning(true);
-              panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+              if (canPan || e.button === 1) beginPan(e);
             }}
+            style={{
+              position: 'absolute',
+              left: '50%',
+              top: '50%',
+              width: 'max-content',
+              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+            }}
+            className="flex flex-col items-center gap-1.5 shrink-0"
           >
-            <figure className="relative">
-              <img
-                src={beforeSrc}
-                onLoad={!afterSrc ? handleLoad : undefined}
-                draggable={false}
-                className={`${zoomMode === 'fit' ? 'max-h-[66vh] max-w-[42vw]' : ''} rounded border border-[#312F2B] block`}
-                style={!afterSrc && zoomMode === 'fit' ? { maxWidth: '78vw', maxHeight: '68vh' } : undefined}
-              />
-              <figcaption className="text-[10px] font-mono text-[#A6A29A] mt-1">
-                before {beforeStat?.width ? `· ${beforeStat.width}×${beforeStat.height}` : ''}
-              </figcaption>
-            </figure>
-            {afterSrc && (
-              <figure className="relative">
-                <img
-                  src={afterSrc}
-                  onLoad={handleLoad}
-                  draggable={false}
-                  className={`${zoomMode === 'fit' ? 'max-h-[66vh] max-w-[42vw]' : ''} rounded border border-[#D97757]/50 block`}
-                />
-                <figcaption className="text-[10px] font-mono text-[#D97757] mt-1">
-                  after x{scale} {afterStat?.width ? `· ${afterStat.width}×${afterStat.height}` : ''}
-                </figcaption>
-              </figure>
+            <img
+              src={beforeSrc}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
+              }}
+              draggable={false}
+              style={{ width: renderBeforeW, height: renderH }}
+              className="block rounded border border-[#312F2B] shadow-2xl pointer-events-none"
+            />
+            {beforeDim && (
+              <span className="text-[10px] font-mono text-[#A6A29A]">Input · {beforeDim}</span>
             )}
           </div>
         )}
 
+        {/* Side-by-side mode: identical displayed height, centered, synced zoom/pan */}
+        {beforeSrc && afterSrc && sideBySide && (
+          <div
+            onPointerDown={(e) => {
+              if (canPan || e.button === 1) beginPan(e);
+            }}
+            style={{
+              position: 'absolute',
+              left: '50%',
+              top: '50%',
+              width: 'max-content',
+              gap: sideGap,
+              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+            }}
+            className={`flex items-start flex-nowrap shrink-0 ${
+              isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : ''
+            }`}
+          >
+            <figure className="flex flex-col items-center shrink-0 gap-1.5 m-0">
+              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
+                <span>Before</span>
+                {beforeDim && <span className="text-[#A6A29A]">{beforeDim}</span>}
+              </div>
+              <img
+                src={beforeSrc}
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
+                }}
+                draggable={false}
+                style={{ width: renderBeforeW, height: renderH }}
+                className="block rounded border border-[#312F2B] shadow-2xl pointer-events-none"
+              />
+            </figure>
+
+            <figure className="flex flex-col items-center shrink-0 gap-1.5 m-0">
+              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757]">
+                <span>After · {scaleLabel}</span>
+                {afterDim && <span className="text-[#A6A29A]">{afterDim}</span>}
+              </div>
+              <img
+                src={afterSrc}
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  if (img.naturalWidth > 0) setAfterNatural({ w: img.naturalWidth, h: img.naturalHeight });
+                }}
+                draggable={false}
+                style={{ width: renderAfterW, height: renderH }}
+                className="block rounded border border-[#D97757]/50 shadow-2xl pointer-events-none"
+              />
+            </figure>
+          </div>
+        )}
+
+        {/* Slider mode: direct pixel sizing, centered, crisp handle */}
         {beforeSrc && afterSrc && !sideBySide && (
           <div
             ref={stageRef}
@@ -338,10 +462,9 @@ export function CompareViewer({
               position: 'absolute',
               left: '50%',
               top: '50%',
-              width: imgW,
-              height: imgH,
-              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px)) scale(${effectiveZoom})`,
-              transformOrigin: 'center center',
+              width: renderAfterW,
+              height: renderH,
+              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
             }}
             className={`rounded border border-[#312F2B] shadow-2xl shrink-0 ${
               isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : 'cursor-ew-resize'
@@ -349,24 +472,28 @@ export function CompareViewer({
           >
             <img
               src={afterSrc}
-              onLoad={handleLoad}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0) setAfterNatural({ w: img.naturalWidth, h: img.naturalHeight });
+              }}
               draggable={false}
               className="w-full h-full block rounded pointer-events-none"
             />
             <img
               src={beforeSrc}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
+              }}
               draggable={false}
               className="absolute inset-0 w-full h-full block rounded pointer-events-none"
               style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
             />
 
-            {/* Vertical split line + draggable handle scaled inversely so it stays crisp */}
             <div
-              className="absolute top-0 bottom-0 pointer-events-none"
+              className="absolute top-0 bottom-0 w-0.5 bg-[#D97757] pointer-events-none"
               style={{
                 left: `${split}%`,
-                width: `${Math.max(1.5, 2 / effectiveZoom)}px`,
-                background: '#D97757',
                 transform: 'translateX(-50%)',
                 boxShadow: '0 0 8px rgba(0,0,0,0.65)',
               }}
@@ -377,7 +504,7 @@ export function CompareViewer({
               onPointerDown={onHandlePointerDown}
               style={{
                 left: `${split}%`,
-                transform: `translate(-50%, -50%) scale(${1 / effectiveZoom})`,
+                transform: 'translate(-50%, -50%)',
               }}
               className="absolute top-1/2 w-8 h-8 rounded-full bg-[#141311]/95 border-2 border-[#D97757] text-[#ECEAE4] shadow-lg flex items-center justify-center cursor-ew-resize hover:bg-[#2C2A26] transition-colors"
             >
@@ -389,16 +516,21 @@ export function CompareViewer({
         {/* Corner hint overlays */}
         {beforeSrc && afterSrc && !sideBySide && (
           <>
-            <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
+            <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
               Before
             </span>
-            <span className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757]">
-              After · {scale}x
+            <span className="pointer-events-none absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/90 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757]">
+              After · {scaleLabel}
             </span>
-            <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/80 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
+            <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
               ← → nudge split · Shift+← → fast · Double-click Fit/100%{canPan ? ' · Drag to pan' : ''}
             </span>
           </>
+        )}
+        {beforeSrc && afterSrc && sideBySide && (
+          <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
+            Synced zoom & pan · Ctrl+Scroll zoom · Double-click Fit/100%{canPan ? ' · Drag to pan' : ''}
+          </span>
         )}
       </div>
     </div>

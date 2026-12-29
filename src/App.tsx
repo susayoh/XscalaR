@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  clampJpgQuality,
   DEFAULT_SETTINGS,
+  effectiveScale,
   formatOutputName,
   MODELS,
   outputPath,
@@ -235,7 +237,7 @@ export default function App() {
           it.status === 'queued'
             ? {
                 ...it,
-                output: outputPath(it.input, next.outputDir, next.format, next.scale, {
+                output: outputPath(it.input, next.outputDir, next.format, effectiveScale(next), {
                   model: next.model,
                   nameTemplate: next.nameTemplate,
                 }),
@@ -259,7 +261,7 @@ export default function App() {
       const item: QueueItem = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         input,
-        output: outputPath(input, s.outputDir, s.format, s.scale, {
+        output: outputPath(input, s.outputDir, s.format, effectiveScale(s), {
           model: s.model,
           nameTemplate: s.nameTemplate,
         }),
@@ -285,11 +287,12 @@ export default function App() {
       setLog((l) => [...l, 'Configure realesrgan-ncnn-vulkan.exe first (auto-detect, browse, or download).']);
       return;
     }
+    const finalScale = effectiveScale(s);
     const jobs = itemsRef.current
       .filter((i) => i.status !== 'done' && i.status !== 'skipped')
       .map((i) => ({
         ...i,
-        output: outputPath(i.input, s.outputDir, s.format, s.scale, {
+        output: outputPath(i.input, s.outputDir, s.format, finalScale, {
           model: s.model,
           nameTemplate: s.nameTemplate,
         }),
@@ -312,7 +315,7 @@ export default function App() {
     activeRunMetaRef.current = {
       ids: jobs.map((j) => j.id),
       model: s.model,
-      scale: s.scale,
+      scale: finalScale,
       format: s.format,
       nameTemplate: s.nameTemplate,
     };
@@ -409,16 +412,18 @@ export default function App() {
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
   const compact = settings.density === 'compact';
 
+  const finalScale = effectiveScale(settings);
+  const scaleLabel = settings.postDownscale ? '4x→2x' : `${settings.scale}x`;
   const previewFilename = sel
     ? basename(
-        outputPath(sel.input, settings.outputDir, settings.format, settings.scale, {
+        outputPath(sel.input, settings.outputDir, settings.format, finalScale, {
           model: settings.model,
           nameTemplate: settings.nameTemplate,
         }),
       )
     : formatOutputName('image', settings.nameTemplate, {
         model: settings.model,
-        scale: settings.scale,
+        scale: finalScale,
         format: settings.format,
       });
 
@@ -526,7 +531,7 @@ export default function App() {
             afterSrc={sel?.outThumb}
             beforeStat={sel?.inStat}
             afterStat={sel?.outStat}
-            scale={settings.scale}
+            scaleLabel={scaleLabel}
             status={sel?.status}
             compact={compact}
             onCopyOutput={
@@ -611,14 +616,20 @@ export default function App() {
           </div>
 
           <div>
-            <div className={labelCls}>Scale</div>
+            <div className="flex items-center justify-between">
+              <div className={labelCls}>Scale</div>
+              {settings.postDownscale && (
+                <span className="text-[10px] font-mono text-[#D97757]">4x→2x</span>
+              )}
+            </div>
             <div className="flex gap-1 mt-1">
               {([2, 3, 4] as const).map((s) => (
                 <button
                   key={s}
+                  disabled={settings.postDownscale}
                   onClick={() => save({ ...settings, scale: s })}
-                  className={`flex-1 py-1 rounded-md text-[11px] font-mono border cursor-pointer ${
-                    settings.scale === s
+                  className={`flex-1 py-1 rounded-md text-[11px] font-mono border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    !settings.postDownscale && settings.scale === s
                       ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                       : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
                   }`}
@@ -627,6 +638,15 @@ export default function App() {
                 </button>
               ))}
             </div>
+            <label className="flex items-center gap-2 mt-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.postDownscale}
+                onChange={(e) => save({ ...settings, postDownscale: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#A6A29A]">4x → 2x post-downscale</span>
+            </label>
           </div>
 
           <div>
@@ -640,6 +660,23 @@ export default function App() {
               <option value="jpg">jpg</option>
               <option value="webp">webp</option>
             </select>
+            {settings.format === 'jpg' && (
+              <div className="mt-2 space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#A6A29A]">
+                  <span>JPG quality</span>
+                  <span className="text-[#ECEAE4]">{clampJpgQuality(settings.jpgQuality)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={50}
+                  max={100}
+                  step={1}
+                  value={clampJpgQuality(settings.jpgQuality)}
+                  onChange={(e) => save({ ...settings, jpgQuality: clampJpgQuality(Number(e.target.value)) })}
+                  className="w-full accent-[#D97757] cursor-pointer"
+                />
+              </div>
+            )}
           </div>
 
           <div>

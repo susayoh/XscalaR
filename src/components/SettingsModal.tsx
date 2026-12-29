@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  clampJpgQuality,
+  effectiveScale,
   formatBytes,
   formatOutputName,
   MODELS,
@@ -65,7 +67,7 @@ export function SettingsModal({
 
   const sampleName = formatOutputName('sample_photo', settings.nameTemplate, {
     model: settings.model,
-    scale: settings.scale,
+    scale: effectiveScale(settings),
     format: settings.format,
   });
 
@@ -239,14 +241,20 @@ export function SettingsModal({
               </div>
 
               <div className="space-y-1">
-                <label className="text-[11px] text-[#A6A29A]">Scale factor</label>
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] text-[#A6A29A]">Scale factor</label>
+                  {settings.postDownscale && (
+                    <span className="text-[10px] font-mono text-[#D97757]">4x → 2x final</span>
+                  )}
+                </div>
                 <div className="flex gap-1.5">
                   {([2, 3, 4] as const).map((s) => (
                     <button
                       key={s}
+                      disabled={settings.postDownscale}
                       onClick={() => onSave({ ...settings, scale: s })}
-                      className={`flex-1 py-1.5 rounded-md text-xs font-mono border cursor-pointer transition-colors ${
-                        settings.scale === s
+                      className={`flex-1 py-1.5 rounded-md text-xs font-mono border cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                        !settings.postDownscale && settings.scale === s
                           ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757] font-semibold'
                           : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
                       }`}
@@ -255,9 +263,43 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+                <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.postDownscale}
+                    onChange={(e) => onSave({ ...settings, postDownscale: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4]">
+                    Post-downscale (4x engine → 2x final)
+                  </span>
+                </label>
               </div>
 
               <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] text-[#A6A29A]">JPG quality</label>
+                  <span className="text-[10px] font-mono text-[#ECEAE4]">
+                    {clampJpgQuality(settings.jpgQuality)}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="range"
+                    min={50}
+                    max={100}
+                    step={1}
+                    value={clampJpgQuality(settings.jpgQuality)}
+                    onChange={(e) => onSave({ ...settings, jpgQuality: clampJpgQuality(Number(e.target.value)) })}
+                    className="flex-1 accent-[#D97757] cursor-pointer"
+                  />
+                </div>
+                <p className="text-[10px] text-[#6E6A63]">
+                  Applied when encoding <span className="font-mono text-[#A6A29A]">jpg</span> outputs (re-encoded from lossless PNG).
+                </p>
+              </div>
+
+              <div className="space-y-1 md:col-span-2">
                 <label className="text-[11px] text-[#A6A29A]">Tile size (0 = auto)</label>
                 <div className="flex gap-1.5 items-center">
                   <input
@@ -272,7 +314,7 @@ export function SettingsModal({
                     <button
                       key={preset}
                       onClick={() => onSave({ ...settings, tileSize: preset })}
-                      className={`px-2 py-1.5 rounded text-[10px] font-mono border cursor-pointer ${
+                      className={`px-2.5 py-1.5 rounded text-[10px] font-mono border cursor-pointer shrink-0 ${
                         settings.tileSize === preset
                           ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                           : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
