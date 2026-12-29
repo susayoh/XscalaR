@@ -130,6 +130,8 @@ export function CompareViewer({
   const loupeElRef = useRef<HTMLDivElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const loupeBadgeRef = useRef<HTMLDivElement>(null);
+  const loupeBeforeLblRef = useRef<HTMLSpanElement>(null);
+  const loupeAfterLblRef = useRef<HTMLSpanElement>(null);
 
   const beforeDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
   const afterDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
@@ -384,6 +386,13 @@ export function CompareViewer({
       const badge = loupeBadgeRef.current;
       if (badge) {
         badge.textContent = `${loupeZoom}x · ${Math.round(split)}%`;
+      }
+      const splitRatio = clampedSplitPx / pxSize;
+      if (loupeBeforeLblRef.current) {
+        loupeBeforeLblRef.current.style.opacity = splitRatio > 0.12 ? '1' : '0';
+      }
+      if (loupeAfterLblRef.current) {
+        loupeAfterLblRef.current.style.opacity = splitRatio < 0.88 ? '1' : '0';
       }
     },
     [afterSrc, baseAfterW, baseH, beforeSrc, effectiveZoom, hideLoupe, loupeEnabled, loupeZoom, sideBySide, split],
@@ -649,7 +658,7 @@ export function CompareViewer({
         onDoubleClick={handleDoubleClick}
         className={`relative flex-1 overflow-hidden flex items-center justify-center min-h-0 select-none ${
           hasTransparency ? 'checker-bg' : 'bg-[#141311]'
-        } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-crosshair' : beforeSrc ? 'cursor-grab' : ''}`}
+        } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-none' : beforeSrc ? 'cursor-grab' : ''}`}
       >
         {!beforeSrc && (
           <div className="text-center px-6 space-y-2 pointer-events-none">
@@ -822,6 +831,18 @@ export function CompareViewer({
             height={LOUPE_SIZE}
             className="w-full h-full block"
           />
+          <span
+            ref={loupeBeforeLblRef}
+            className="absolute top-2.5 left-1/2 -translate-x-[calc(100%+6px)] px-1.5 py-0.5 rounded bg-[#141311]/85 text-[8px] font-mono uppercase tracking-wider text-[#ECEAE4] transition-opacity"
+          >
+            B
+          </span>
+          <span
+            ref={loupeAfterLblRef}
+            className="absolute top-2.5 left-1/2 translate-x-[6px] px-1.5 py-0.5 rounded bg-[#141311]/85 text-[8px] font-mono uppercase tracking-wider text-[#D97757] transition-opacity"
+          >
+            A
+          </span>
           <div
             ref={loupeBadgeRef}
             className="absolute bottom-2 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[9px] font-mono text-[#ECEAE4] whitespace-nowrap"

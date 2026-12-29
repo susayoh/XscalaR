@@ -40,6 +40,9 @@ const primaryBtnCls =
 
 const MODEL_META: Record<Model, string> = {
   'realesrgan-x4plus': 'General photos & sharp textures',
+  'ultramix-balanced-4x': 'Balanced sharpness & natural detail (non-commercial)',
+  'high-fidelity-4x': 'HFA2k — smooth textures, paintings & illustrations',
+  'remacri-4x': 'Natural photo detail & sharpness (non-commercial)',
   'realesrnet-x4plus': 'Smoother, less hallucinated detail',
   'realesrgan-x4plus-anime': 'Anime, line art & illustrations',
 };
@@ -371,14 +374,14 @@ export function SettingsModal({
                         ...settings,
                         qualityMode: e.target.checked,
                         ...(e.target.checked
-                          ? { overlappedTiling: true, tileOverlap: 128, tileSize: 128, threads: '1:1:1', tta: true }
+                          ? { overlappedTiling: true, tileOverlap: 64, tileSize: 256, threads: '1:1:1', tta: true }
                           : {}),
                       })
                     }
                     className="accent-[#D97757] w-3.5 h-3.5 rounded"
                   />
                   <span className="text-[11px] text-[#ECEAE4] font-medium">
-                    Quality Mode (crop 576, ov 128, t 128, -j 1:1:1, TTA)
+                    Quality Mode (crop=tile 256, ov 64, -j 1:1:1, TTA)
                   </span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
@@ -402,7 +405,7 @@ export function SettingsModal({
                         disabled={settings.qualityMode}
                         onClick={() => onSave({ ...settings, tileOverlap: clampOverlap(ov) })}
                         className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer disabled:opacity-50 ${
-                          (settings.qualityMode ? 128 : settings.tileOverlap) === ov
+                          (settings.qualityMode ? 64 : settings.tileOverlap) === ov
                             ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                             : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
                         }`}

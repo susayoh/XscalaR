@@ -763,7 +763,7 @@ export default function App() {
                     save({
                       ...settings,
                       qualityMode: e.target.checked,
-                      ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 128, tileSize: 128, threads: '1:1:1', tta: true } : {}),
+                      ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 64, tileSize: 256, threads: '1:1:1', tta: true } : {}),
                     })
                   }
                   className="accent-[#D97757] w-3.5 h-3.5"
@@ -779,7 +779,7 @@ export default function App() {
                   className="accent-[#D97757] w-3.5 h-3.5"
                 />
                 <span className="text-[11px] text-[#A6A29A]">
-                  Overlapped tiling ({settings.qualityMode ? 128 : settings.tileOverlap}px)
+                  Overlapped tiling ({settings.qualityMode ? 64 : settings.tileOverlap}px)
                 </span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer select-none">
