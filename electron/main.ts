@@ -1,15 +1,19 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { ChildProcess, execFile } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import {
   buildArgs,
+  clampJpgQuality,
   DEFAULT_SETTINGS,
+  downscaleHalfSize,
   estimateEtaSeconds,
   HistoryEntry,
   isImagePath,
   isProgressOnlyLine,
   Job,
+  needsPostProcess,
   normalizeRestoredJobs,
   parseProgress,
   Settings,
@@ -146,9 +150,60 @@ function loadSettingsWithAutoDetect(): Settings {
   return settings;
 }
 
+async function encodeWebpFromPng(pngDataUrl: string, targetW: number, targetH: number): Promise<Buffer> {
+  if (!win || win.isDestroyed()) {
+    throw new Error('Cannot encode WebP without an active window.');
+  }
+  const encoded: string = await win.webContents.executeJavaScript(`
+    (async () => {
+      const img = new Image();
+      img.src = ${JSON.stringify(pngDataUrl)};
+      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; });
+      const canvas = document.createElement('canvas');
+      canvas.width = ${targetW};
+      canvas.height = ${targetH};
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, ${targetW}, ${targetH});
+      return canvas.toDataURL('image/webp', 0.92);
+    })()
+  `);
+  const base64 = encoded.replace(/^data:image\/webp;base64,/, '');
+  return Buffer.from(base64, 'base64');
+}
+
+async function postProcessOutput(tempPngPath: string, finalOutputPath: string, settings: Settings): Promise<void> {
+  let img = nativeImage.createFromPath(tempPngPath);
+  if (img.isEmpty()) {
+    throw new Error('Failed to decode intermediate PNG for post-processing');
+  }
+  const size = img.getSize();
+  const target = settings.postDownscale ? downscaleHalfSize(size.width, size.height) : size;
+
+  if (settings.format === 'webp') {
+    const pngDataUrl = `data:image/png;base64,${fs.readFileSync(tempPngPath).toString('base64')}`;
+    const webpBuf = await encodeWebpFromPng(pngDataUrl, target.width, target.height);
+    fs.writeFileSync(finalOutputPath, webpBuf);
+    return;
+  }
+
+  if (settings.postDownscale) {
+    img = img.resize({ width: target.width, height: target.height, quality: 'best' });
+  }
+
+  if (settings.format === 'jpg') {
+    const quality = clampJpgQuality(settings.jpgQuality);
+    fs.writeFileSync(finalOutputPath, img.toJPEG(quality));
+  } else {
+    fs.writeFileSync(finalOutputPath, img.toPNG());
+  }
+}
+
 async function runQueue(jobs: Job[], settings: Settings) {
   cancelledAll = false;
   cancelledJobIds.clear();
+  const usePost = needsPostProcess(settings);
 
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
@@ -169,9 +224,17 @@ async function runQueue(jobs: Job[], settings: Settings) {
     let lastProgressVal = -1;
     let stderrRemainder = '';
     let stdoutRemainder = '';
+    const tempEngineOutput = usePost
+      ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
+      : job.output;
+    const args = buildArgs(
+      { input: job.input, output: tempEngineOutput },
+      settings,
+      usePost ? { format: 'png' } : undefined,
+    );
 
     send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined });
-    send('log', `$ ${settings.exePath} ${buildArgs(job, settings).join(' ')}`);
+    send('log', `$ ${settings.exePath} ${args.join(' ')}`);
 
     const handleOutputChunk = (raw: string, isStderr: boolean) => {
       const prev = isStderr ? stderrRemainder : stdoutRemainder;
@@ -218,7 +281,7 @@ async function runQueue(jobs: Job[], settings: Settings) {
       await new Promise<void>((resolve, reject) => {
         const child = execFile(
           settings.exePath,
-          buildArgs(job, settings),
+          args,
           { windowsHide: true },
           (err) => {
             if (current === child) current = null;
@@ -239,8 +302,20 @@ async function runQueue(jobs: Job[], settings: Settings) {
       if (stderrRemainder && !isProgressOnlyLine(stderrRemainder)) send('log', stderrRemainder.trimEnd());
       if (stdoutRemainder && !isProgressOnlyLine(stdoutRemainder)) send('log', stdoutRemainder.trimEnd());
 
-      if (!fs.existsSync(job.output)) {
+      if (!fs.existsSync(tempEngineOutput)) {
         throw new Error('Engine finished but output file was not created');
+      }
+
+      if (usePost) {
+        const notes: string[] = [];
+        if (settings.postDownscale) notes.push('4x→2x downscale');
+        if (settings.format === 'jpg') notes.push(`JPG quality ${clampJpgQuality(settings.jpgQuality)}%`);
+        send('log', `Post-processing (${notes.join(', ')}) → ${job.output}`);
+        await postProcessOutput(tempEngineOutput, job.output, settings);
+      }
+
+      if (!fs.existsSync(job.output)) {
+        throw new Error('Post-processing finished but output file was not created');
       }
 
       const elapsedMs = Date.now() - startedAt;
@@ -269,6 +344,9 @@ async function runQueue(jobs: Job[], settings: Settings) {
         send('log', `ERROR ${job.input}: ${msg}`);
       }
     } finally {
+      if (usePost) {
+        fs.rmSync(tempEngineOutput, { force: true });
+      }
       currentJobId = null;
     }
   }
@@ -299,7 +377,11 @@ function createWindow() {
 app.whenReady().then(() => {
   ipcMain.handle('settings:get', () => loadSettingsWithAutoDetect());
   ipcMain.handle('settings:set', (_e, s: Settings) => {
-    const merged = { ...DEFAULT_SETTINGS, ...s };
+    const merged: Settings = {
+      ...DEFAULT_SETTINGS,
+      ...s,
+      jpgQuality: clampJpgQuality(s.jpgQuality),
+    };
     writeJson(settingsFile(), merged);
     return merged;
   });

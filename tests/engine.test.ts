@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildArgs,
+  clampJpgQuality,
   DEFAULT_NAME_TEMPLATE,
   DEFAULT_SETTINGS,
+  downscaleHalfSize,
+  effectiveScale,
   estimateEtaSeconds,
   formatDuration,
   formatOutputName,
   isImagePath,
   isProgressOnlyLine,
+  needsPostProcess,
   nextQueued,
   normalizeRestoredJobs,
   outputPath,
@@ -107,5 +111,23 @@ describe('engine', () => {
       progress: undefined,
       etaSeconds: undefined,
     });
+  });
+
+  it('handles post-downscale 4x->2x and jpg quality helpers', () => {
+    const ss = { ...DEFAULT_SETTINGS, scale: 2 as const, postDownscale: true };
+    expect(buildArgs({ input: 'a.png', output: 'tmp.png' }, ss, { format: 'png' }))
+      .toEqual(['-i', 'a.png', '-o', 'tmp.png', '-n', 'realesrgan-x4plus', '-s', '4', '-f', 'png']);
+    expect(effectiveScale(ss)).toBe(2);
+    expect(effectiveScale({ ...DEFAULT_SETTINGS, scale: 3, postDownscale: false })).toBe(3);
+    expect(effectiveScale({ ...DEFAULT_SETTINGS, scale: 4, postDownscale: true })).toBe(2);
+    expect(needsPostProcess({ postDownscale: false, format: 'png' })).toBe(false);
+    expect(needsPostProcess({ postDownscale: false, format: 'jpg' })).toBe(true);
+    expect(needsPostProcess({ postDownscale: true, format: 'webp' })).toBe(true);
+    expect(downscaleHalfSize(1024, 768)).toEqual({ width: 512, height: 384 });
+    expect(downscaleHalfSize(1, 1)).toEqual({ width: 1, height: 1 });
+    expect(clampJpgQuality(0)).toBe(1);
+    expect(clampJpgQuality(150)).toBe(100);
+    expect(clampJpgQuality(85.6)).toBe(86);
+    expect(clampJpgQuality(Number.NaN)).toBe(DEFAULT_SETTINGS.jpgQuality);
   });
 });

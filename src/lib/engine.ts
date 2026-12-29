@@ -21,6 +21,8 @@ export interface Settings {
   nameTemplate: string;
   skipExisting: boolean;
   density: Density;
+  postDownscale: boolean;
+  jpgQuality: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -33,7 +35,29 @@ export const DEFAULT_SETTINGS: Settings = {
   nameTemplate: DEFAULT_NAME_TEMPLATE,
   skipExisting: false,
   density: 'comfortable',
+  postDownscale: false,
+  jpgQuality: 92,
 };
+
+export function clampJpgQuality(q: number): number {
+  if (!Number.isFinite(q)) return DEFAULT_SETTINGS.jpgQuality;
+  return Math.max(1, Math.min(100, Math.round(q)));
+}
+
+export function effectiveScale(s: Pick<Settings, 'scale' | 'postDownscale'>): 2 | 3 | 4 {
+  return s.postDownscale ? 2 : s.scale;
+}
+
+export function needsPostProcess(s: Pick<Settings, 'postDownscale' | 'format'>): boolean {
+  return Boolean(s.postDownscale) || s.format === 'jpg';
+}
+
+export function downscaleHalfSize(width: number, height: number): { width: number; height: number } {
+  return {
+    width: Math.max(1, Math.round(width / 2)),
+    height: Math.max(1, Math.round(height / 2)),
+  };
+}
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'skipped' | 'error' | 'cancelled';
 
@@ -123,8 +147,14 @@ export function outputPath(
   return `${dir}${joiner}${fileName}`;
 }
 
-export function buildArgs(job: Pick<Job, 'input' | 'output'>, s: Settings): string[] {
-  const args = ['-i', job.input, '-o', job.output, '-n', s.model, '-s', String(s.scale), '-f', s.format];
+export function buildArgs(
+  job: Pick<Job, 'input' | 'output'>,
+  s: Settings,
+  overrides?: { scale?: 2 | 3 | 4; format?: Format },
+): string[] {
+  const runScale = overrides?.scale ?? (s.postDownscale ? 4 : s.scale);
+  const runFormat = overrides?.format ?? s.format;
+  const args = ['-i', job.input, '-o', job.output, '-n', s.model, '-s', String(runScale), '-f', runFormat];
   if (s.tileSize > 0) args.push('-t', String(s.tileSize));
   return args;
 }
