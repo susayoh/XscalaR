@@ -5,6 +5,7 @@ import {
   effectiveScale,
   formatOutputName,
   MODELS,
+  normalizeThreads,
   outputPath,
   removeCompleted,
   reorderItems,
@@ -680,15 +681,52 @@ export default function App() {
           </div>
 
           <div>
-            <div className={labelCls}>Tile size (0 = auto)</div>
-            <input
-              type="number"
-              min={0}
-              step={32}
-              className={fieldCls + ' mt-1'}
-              value={settings.tileSize}
-              onChange={(e) => save({ ...settings, tileSize: Math.max(0, Number(e.target.value) || 0) })}
-            />
+            <div className={labelCls}>Tile & VRAM</div>
+            <div className="flex flex-wrap gap-1 mt-1">
+              {[64, 100, 128, 200, 256].map((preset) => (
+                <button
+                  key={preset}
+                  onClick={() => save({ ...settings, tileSize: preset })}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                    settings.tileSize === preset
+                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 mt-1.5">
+              <span className="text-[10px] font-mono text-[#A6A29A] shrink-0">-j</span>
+              <input
+                type="text"
+                className={fieldCls + ' !py-1'}
+                value={settings.threads}
+                onChange={(e) => save({ ...settings, threads: e.target.value })}
+                onBlur={(e) => save({ ...settings, threads: normalizeThreads(e.target.value) })}
+              />
+            </div>
+            <div className="space-y-1 mt-2">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.overlappedTiling}
+                  onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
+                  className="accent-[#D97757] w-3.5 h-3.5"
+                />
+                <span className="text-[11px] text-[#A6A29A]">Overlapped tiling ({settings.tileOverlap}px)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.tta}
+                  onChange={(e) => save({ ...settings, tta: e.target.checked })}
+                  className="accent-[#D97757] w-3.5 h-3.5"
+                />
+                <span className="text-[11px] text-[#A6A29A]">TTA quality mode (-x)</span>
+              </label>
+            </div>
           </div>
 
           <div>

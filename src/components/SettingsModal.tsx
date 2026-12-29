@@ -1,11 +1,16 @@
 import { useState } from 'react';
 import {
   clampJpgQuality,
+  clampOverlap,
   effectiveScale,
   formatBytes,
   formatOutputName,
   MODELS,
   NAME_TEMPLATE_PRESETS,
+  normalizeThreads,
+  OVERLAP_PRESETS,
+  THREAD_PRESETS,
+  TILE_PRESETS,
 } from '../lib/engine';
 import type { Density, Format, Model, Settings } from '../lib/engine';
 import type { EngineDetectionResult, EngineDownloadProgress } from '../vite-env';
@@ -299,18 +304,18 @@ export function SettingsModal({
                 </p>
               </div>
 
-              <div className="space-y-1 md:col-span-2">
-                <label className="text-[11px] text-[#A6A29A]">Tile size (0 = auto)</label>
-                <div className="flex gap-1.5 items-center">
+              <div className="space-y-1.5 md:col-span-2">
+                <label className="text-[11px] text-[#A6A29A]">Tile size (0 = auto, auto-halves on VRAM error)</label>
+                <div className="flex flex-wrap gap-1.5 items-center">
                   <input
                     type="number"
                     min={0}
-                    step={32}
-                    className={fieldCls}
+                    step={16}
+                    className={fieldCls + ' !w-24'}
                     value={settings.tileSize}
                     onChange={(e) => onSave({ ...settings, tileSize: Math.max(0, Number(e.target.value) || 0) })}
                   />
-                  {[0, 128, 256, 512].map((preset) => (
+                  {TILE_PRESETS.map((preset) => (
                     <button
                       key={preset}
                       onClick={() => onSave({ ...settings, tileSize: preset })}
@@ -324,6 +329,79 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] text-[#A6A29A]">Threads (-j load:proc:save)</label>
+                <div className="flex flex-wrap gap-1.5 items-center">
+                  <input
+                    type="text"
+                    className={fieldCls + ' !w-24'}
+                    value={settings.threads}
+                    onChange={(e) => onSave({ ...settings, threads: e.target.value })}
+                    onBlur={(e) => onSave({ ...settings, threads: normalizeThreads(e.target.value) })}
+                  />
+                  {THREAD_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      onClick={() => onSave({ ...settings, threads: preset })}
+                      className={`px-2 py-1.5 rounded text-[10px] font-mono border cursor-pointer shrink-0 ${
+                        settings.threads === preset
+                          ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                          : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-[#6E6A63]">
+                  Default <span className="font-mono text-[#A6A29A]">1:1:1</span> minimizes VRAM spikes on 4 GB GPUs.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] text-[#A6A29A]">Reliability & Quality</label>
+                <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={settings.overlappedTiling}
+                    onChange={(e) => onSave({ ...settings, overlappedTiling: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4]">
+                    Overlapped tiling (feather-blend seams)
+                  </span>
+                </label>
+                {settings.overlappedTiling && (
+                  <div className="flex items-center gap-1.5 pl-5">
+                    <span className="text-[10px] font-mono text-[#A6A29A]">Overlap:</span>
+                    {OVERLAP_PRESETS.map((ov) => (
+                      <button
+                        key={ov}
+                        onClick={() => onSave({ ...settings, tileOverlap: clampOverlap(ov) })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                          settings.tileOverlap === ov
+                            ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                            : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
+                        }`}
+                      >
+                        {ov}px
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={settings.tta}
+                    onChange={(e) => onSave({ ...settings, tta: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4]">
+                    TTA mode (-x, slower / higher quality)
+                  </span>
+                </label>
               </div>
             </div>
           </section>
@@ -432,8 +510,10 @@ export function SettingsModal({
                 <span>Open settings</span>
                 <span className="text-[#ECEAE4]">← / →</span>
                 <span>Nudge slider (Shift=10%)</span>
+                <span className="text-[#ECEAE4]">L</span>
+                <span>Toggle loupe (2x–8x)</span>
                 <span className="text-[#ECEAE4]">Esc</span>
-                <span>Close modal / cancel</span>
+                <span>Close loupe / modal / cancel</span>
               </div>
             </section>
           </div>
