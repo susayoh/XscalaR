@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
+import { Worker } from 'worker_threads';
 import {
   clampJpgQuality,
   clampOverlap,
@@ -14,13 +15,23 @@ import {
   HistoryEntry,
   isImagePath,
   Job,
+  ModelRunTarget,
   needsPostProcess,
   normalizeRestoredJobs,
   normalizeThreads,
   resolveEffectiveTileSize,
   Settings,
 } from '../src/lib/engine';
+import { engineForModel, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
+import {
+  deleteOnnxModel,
+  downloadOnnxModel,
+  getOnnxModelFilePath,
+  importCustomOnnxModel,
+  listDownloadedOnnxModels,
+} from './onnx-manager';
+import { runOnnxInWorker } from './onnx-runner';
 import {
   getImagePixelStats,
   runEngineWithRetry,
@@ -37,6 +48,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let lastDetectedGpu: string | null = null;
+let currentWorker: Worker | null = null;
+let onnxDownloadAbort: AbortController | null = null;
 
 let win: BrowserWindow | null = null;
 let current: ChildProcess | null = null;
@@ -49,6 +62,7 @@ const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const historyFile = () => path.join(app.getPath('userData'), 'history.json');
 const queueFile = () => path.join(app.getPath('userData'), 'queue.json');
 const engineDir = () => path.join(app.getPath('userData'), 'engine');
+const onnxModelsDir = () => path.join(app.getPath('userData'), 'models', 'onnx');
 
 function readObjectJson<T extends object>(file: string, fallback: T): T {
   try {
@@ -240,6 +254,211 @@ function persistLastTileForGpuModel(gpuName: string | null, model: Settings['mod
   send('settings-updated', next);
 }
 
+function persistLastOnnxTile(provider: string, modelId: string, tileSize: number) {
+  if (!provider || !modelId || tileSize <= 0) return;
+  const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+  const key = `${provider.toLowerCase()}::${modelId.toLowerCase()}`;
+  const map = { ...(s.lastOnnxTileByProviderModel || {}), [key]: tileSize };
+  const next: Settings = { ...s, lastOnnxTileByProviderModel: map };
+  writeJson(settingsFile(), next);
+  send('settings-updated', next);
+}
+
+/**
+ * Ensemble-ready single-model execution helper: dispatches cleanly to either
+ * ONNX Runtime (DirectML/CPU in worker thread) or NCNN/Vulkan (execFile).
+ */
+async function executeModelTarget(
+  job: Job,
+  target: ModelRunTarget,
+  safeSettings: Settings,
+  resumeDir: string | undefined,
+  callbacks: {
+    onLog: (line: string) => void;
+    onProgress: (pct: number) => void;
+    isCancelled: () => boolean;
+  },
+): Promise<{
+  engine: 'ncnn' | 'onnx';
+  provider: string;
+  usedTileSize: number;
+  flaggedTiles: number[];
+  rerunTiles: number[];
+}> {
+  const customModels = safeSettings.customOnnxModels || [];
+  const spec = resolveModel(target.modelId, customModels);
+  const engine = engineForModel(target.modelId, customModels);
+  const modelSettings: Settings = { ...safeSettings, model: target.modelId };
+
+  if (engine === 'onnx') {
+    if (!spec) {
+      throw new Error(`Unknown ONNX model: ${target.modelId}`);
+    }
+    let modelPath = getOnnxModelFilePath(spec, onnxModelsDir());
+    if (!fs.existsSync(modelPath)) {
+      if (!spec.downloadUrl) {
+        throw new Error(`ONNX model file missing: ${modelPath}`);
+      }
+      if (onnxDownloadAbort) {
+        throw new Error('Another ONNX model download is already in progress.');
+      }
+      callbacks.onLog(`Model ${spec.displayName} not found locally — downloading to userData/models/onnx…`);
+      const controller = new AbortController();
+      onnxDownloadAbort = controller;
+      try {
+        modelPath = await downloadOnnxModel(
+          spec,
+          onnxModelsDir(),
+          (p) => send('onnx-download-progress', p),
+          controller.signal,
+        );
+      } finally {
+        onnxDownloadAbort = null;
+      }
+    }
+
+    const res = await runOnnxInWorker(
+      {
+        modelPath,
+        modelSpec: spec,
+        inputPath: job.input,
+        outputPath: job.output,
+        preferredProvider: modelSettings.onnxProvider || 'dml',
+        tileSize: modelSettings.onnxTileSize || 256,
+        overlap: modelSettings.onnxOverlap ?? 32,
+        postDownscale: modelSettings.postDownscale,
+        format: modelSettings.format,
+        jpgQuality: modelSettings.jpgQuality,
+        allowFp16: modelSettings.onnxAllowFp16,
+        resumeDir,
+      },
+      {
+        onWorker: (w) => {
+          currentWorker = w;
+        },
+        onLog: callbacks.onLog,
+        onProgress: callbacks.onProgress,
+        isCancelled: callbacks.isCancelled,
+      },
+    );
+
+    persistLastOnnxTile(res.provider, spec.id, res.usedTileSize);
+    return {
+      engine: 'onnx',
+      provider: res.provider === 'dml' ? 'DirectML' : 'CPU',
+      usedTileSize: res.usedTileSize,
+      flaggedTiles: [],
+      rerunTiles: [],
+    };
+  }
+
+  // Existing NCNN/Vulkan path (unchanged)
+  const engineScale: 2 | 3 | 4 = modelSettings.postDownscale ? 4 : modelSettings.scale;
+  const usePost = needsPostProcess(modelSettings);
+  const useTemp = usePost || modelSettings.overlappedTiling || modelSettings.qualityMode;
+  const tempEngineOutput = useTemp
+    ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
+    : job.output;
+
+  const ncnnCallbacks = {
+    onChild: (child: ChildProcess | null) => {
+      current = child;
+    },
+    onLog: callbacks.onLog,
+    onProgress: callbacks.onProgress,
+    isCancelled: callbacks.isCancelled,
+  };
+
+  try {
+    let alreadyDownscaled = false;
+    let usedTileSize = resolveEffectiveTileSize(modelSettings, lastDetectedGpu);
+    let flaggedTiles: number[] = [];
+    let rerunTiles: number[] = [];
+    let runGpu: string | null = lastDetectedGpu;
+
+    if ((modelSettings.overlappedTiling || modelSettings.qualityMode) && !nativeImage.createFromPath(job.input).isEmpty()) {
+      const result = await upscaleWithOverlappedTiles(
+        job.input,
+        tempEngineOutput,
+        modelSettings,
+        engineScale,
+        ncnnCallbacks,
+        { resumeDir, knownGpuName: lastDetectedGpu },
+      );
+      alreadyDownscaled = Boolean(result.downscaledFrom);
+      usedTileSize = result.usedTileSize;
+      flaggedTiles = result.flaggedTiles;
+      rerunTiles = result.rerunTiles;
+      if (result.gpuName) {
+        lastDetectedGpu = result.gpuName;
+        runGpu = result.gpuName;
+      }
+      if (result.usedTiling) {
+        callbacks.onLog(
+          `Tiled run OK: ${result.tileCount} tiles${result.shiftedTileCount ? ` + ${result.shiftedTileCount} shifted` : ''}, ` +
+            `tile=${result.usedTileSize}, retries=${result.retries}` +
+            `${result.flaggedTiles.length ? `, flagged=[${result.flaggedTiles.map((x) => x + 1).join(',')}] rerun=[${result.rerunTiles.map((x) => x + 1).join(',')}]` : ''}`,
+        );
+      }
+    } else {
+      const inputStats = getImagePixelStats(job.input);
+      const srcSize = nativeImage.createFromPath(job.input).getSize();
+      const expected = srcSize.width > 0 ? { width: srcSize.width * engineScale, height: srcSize.height * engineScale } : undefined;
+      const res = await runEngineWithRetry(
+        job.input,
+        tempEngineOutput,
+        modelSettings,
+        { scale: engineScale, format: useTemp ? 'png' : modelSettings.format, tileSize: usedTileSize },
+        ncnnCallbacks,
+        inputStats,
+        expected,
+      );
+      usedTileSize = res.usedTileSize;
+      if (res.gpuName) {
+        lastDetectedGpu = res.gpuName;
+        runGpu = res.gpuName;
+      }
+      if (res.retries > 0) {
+        callbacks.onLog(`Succeeded after ${res.retries} retry(s) at tile=${res.usedTileSize}`);
+      }
+    }
+
+    if (!fs.existsSync(tempEngineOutput)) {
+      throw new Error('Engine finished but output file was not created');
+    }
+
+    if (useTemp) {
+      const notes: string[] = [];
+      if (modelSettings.postDownscale && !alreadyDownscaled) notes.push('4x→2x downscale');
+      if (modelSettings.format === 'jpg') notes.push(`JPG quality ${modelSettings.jpgQuality}%`);
+      if (notes.length) {
+        callbacks.onLog(`Post-processing (${notes.join(', ')}) → ${job.output}`);
+      }
+      await postProcessOutput(tempEngineOutput, job.output, modelSettings, alreadyDownscaled);
+    }
+
+    if (!fs.existsSync(job.output)) {
+      throw new Error('Post-processing finished but output file was not created');
+    }
+
+    const finalInputStats = getImagePixelStats(job.input);
+    validateImageFile(job.output, finalInputStats);
+    persistLastTileForGpuModel(runGpu, modelSettings.model, usedTileSize);
+
+    return {
+      engine: 'ncnn',
+      provider: 'Vulkan',
+      usedTileSize,
+      flaggedTiles,
+      rerunTiles,
+    };
+  } finally {
+    if (useTemp) {
+      fs.rmSync(tempEngineOutput, { force: true });
+    }
+  }
+}
+
 async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
   cancelledAll = false;
   cancelledJobIds.clear();
@@ -251,9 +470,9 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     tileOverlap: clampOverlap(settings.tileOverlap),
     jpgQuality: clampJpgQuality(settings.jpgQuality),
     lastTileByGpuModel: diskSettings.lastTileByGpuModel || settings.lastTileByGpuModel || {},
+    lastOnnxTileByProviderModel: diskSettings.lastOnnxTileByProviderModel || settings.lastOnnxTileByProviderModel || {},
+    customOnnxModels: diskSettings.customOnnxModels || settings.customOnnxModels || [],
   };
-  const engineScale: 2 | 3 | 4 = safeSettings.postDownscale ? 4 : safeSettings.scale;
-  const usePost = needsPostProcess(safeSettings);
 
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
@@ -271,107 +490,31 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     currentJobId = job.id;
     const startedAt = Date.now();
-    const useTemp = usePost || safeSettings.overlappedTiling || safeSettings.qualityMode;
-    const tempEngineOutput = useTemp
-      ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
-      : job.output;
+    const target: ModelRunTarget = { modelId: safeSettings.model };
+    const jobEngine = engineForModel(target.modelId, safeSettings.customOnnxModels);
 
-    send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined, error: undefined });
+    send('job-status', {
+      id: job.id,
+      status: 'running',
+      progress: 0,
+      etaSeconds: undefined,
+      error: undefined,
+      engine: jobEngine,
+    });
 
     const isCancelled = () => cancelledAll || cancelledJobIds.has(job.id);
-    const callbacks = {
-      onChild: (child: ChildProcess | null) => {
-        current = child;
-      },
-      onLog: (line: string) => send('log', line),
-      onProgress: (pct: number) => {
-        const elapsedMs = Date.now() - startedAt;
-        const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
-        send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs });
-      },
-      isCancelled,
-    };
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
-      let alreadyDownscaled = false;
-      let usedTileSize = resolveEffectiveTileSize(safeSettings, lastDetectedGpu);
-      let flaggedTiles: number[] = [];
-      let rerunTiles: number[] = [];
-      let runGpu: string | null = lastDetectedGpu;
-
-      if ((safeSettings.overlappedTiling || safeSettings.qualityMode) && !nativeImage.createFromPath(job.input).isEmpty()) {
-        const result = await upscaleWithOverlappedTiles(
-          job.input,
-          tempEngineOutput,
-          safeSettings,
-          engineScale,
-          callbacks,
-          { resumeDir, knownGpuName: lastDetectedGpu },
-        );
-        alreadyDownscaled = Boolean(result.downscaledFrom);
-        usedTileSize = result.usedTileSize;
-        flaggedTiles = result.flaggedTiles;
-        rerunTiles = result.rerunTiles;
-        if (result.gpuName) {
-          lastDetectedGpu = result.gpuName;
-          runGpu = result.gpuName;
-        }
-        if (result.usedTiling) {
-          send(
-            'log',
-            `Tiled run OK: ${result.tileCount} tiles${result.shiftedTileCount ? ` + ${result.shiftedTileCount} shifted` : ''}, ` +
-              `tile=${result.usedTileSize}, retries=${result.retries}` +
-              `${result.flaggedTiles.length ? `, flagged=[${result.flaggedTiles.map((x) => x + 1).join(',')}] rerun=[${result.rerunTiles.map((x) => x + 1).join(',')}]` : ''}`,
-          );
-        }
-      } else {
-        const inputStats = getImagePixelStats(job.input);
-        const srcSize = nativeImage.createFromPath(job.input).getSize();
-        const expected = srcSize.width > 0 ? { width: srcSize.width * engineScale, height: srcSize.height * engineScale } : undefined;
-        const res = await runEngineWithRetry(
-          job.input,
-          tempEngineOutput,
-          safeSettings,
-          { scale: engineScale, format: useTemp ? 'png' : safeSettings.format, tileSize: usedTileSize },
-          callbacks,
-          inputStats,
-          expected,
-        );
-        usedTileSize = res.usedTileSize;
-        if (res.gpuName) {
-          lastDetectedGpu = res.gpuName;
-          runGpu = res.gpuName;
-        }
-        if (res.retries > 0) {
-          send('log', `Succeeded after ${res.retries} retry(s) at tile=${res.usedTileSize}`);
-        }
-      }
-
-      if (!fs.existsSync(tempEngineOutput)) {
-        throw new Error('Engine finished but output file was not created');
-      }
-
-      if (useTemp) {
-        const notes: string[] = [];
-        if (safeSettings.postDownscale && !alreadyDownscaled) notes.push('4x→2x downscale');
-        if (safeSettings.format === 'jpg') notes.push(`JPG quality ${safeSettings.jpgQuality}%`);
-        if (notes.length) {
-          send('log', `Post-processing (${notes.join(', ')}) → ${job.output}`);
-        }
-        await postProcessOutput(tempEngineOutput, job.output, safeSettings, alreadyDownscaled);
-      }
-
-      if (!fs.existsSync(job.output)) {
-        throw new Error('Post-processing finished but output file was not created');
-      }
-
-      // Final validation on actual written output file (catches any encoder/GPU corruption)
-      const finalInputStats = getImagePixelStats(job.input);
-      validateImageFile(job.output, finalInputStats);
-
-      // Persist last successful tile size per GPU/model so future runs start there
-      persistLastTileForGpuModel(runGpu, safeSettings.model, usedTileSize);
+      const res = await executeModelTarget(job, target, safeSettings, resumeDir, {
+        onLog: (line) => send('log', line),
+        onProgress: (pct) => {
+          const elapsedMs = Date.now() - startedAt;
+          const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
+          send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs, engine: jobEngine });
+        },
+        isCancelled,
+      });
 
       const elapsedMs = Date.now() - startedAt;
       send('job-status', {
@@ -383,9 +526,11 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         outputStat: statImage(job.output),
         resumeDir: undefined,
         failedTileIndex: undefined,
-        flaggedTiles,
-        rerunTiles,
-        usedTileSize,
+        flaggedTiles: res.flaggedTiles,
+        rerunTiles: res.rerunTiles,
+        usedTileSize: res.usedTileSize,
+        engine: res.engine,
+        provider: res.provider,
       });
     } catch (e) {
       const wasCancelled = isCancelled();
@@ -400,6 +545,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         error: wasCancelled ? undefined : msg,
         resumeDir: tileErr?.resumeDir,
         failedTileIndex: tileErr?.failedTileIndex,
+        engine: jobEngine,
       });
       if (wasCancelled) {
         send('log', `CANCELLED ${job.input}`);
@@ -407,9 +553,6 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         send('log', `ERROR ${job.input}: ${msg}`);
       }
     } finally {
-      if (useTemp) {
-        fs.rmSync(tempEngineOutput, { force: true });
-      }
       currentJobId = null;
     }
   }
@@ -491,10 +634,84 @@ app.whenReady().then(() => {
     return true;
   });
 
+  ipcMain.handle('onnx:list-models', () => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    return listDownloadedOnnxModels(onnxModelsDir(), s.customOnnxModels || []);
+  });
+  ipcMain.handle('onnx:download-model', async (_e, modelId: string) => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const spec = resolveModel(modelId, s.customOnnxModels || []);
+    if (!spec || spec.engine !== 'onnx') {
+      throw new Error(`Unknown ONNX model: ${modelId}`);
+    }
+    if (onnxDownloadAbort) {
+      throw new Error('Another ONNX model download is already in progress.');
+    }
+    const controller = new AbortController();
+    onnxDownloadAbort = controller;
+    try {
+      const filePath = await downloadOnnxModel(
+        spec,
+        onnxModelsDir(),
+        (progress) => send('onnx-download-progress', progress),
+        controller.signal,
+      );
+      return { filePath, models: listDownloadedOnnxModels(onnxModelsDir(), s.customOnnxModels || []) };
+    } finally {
+      onnxDownloadAbort = null;
+    }
+  });
+  ipcMain.handle('onnx:cancel-download', () => {
+    onnxDownloadAbort?.abort();
+    return true;
+  });
+  ipcMain.handle('onnx:delete-model', (_e, modelId: string) => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const isCustom = (s.customOnnxModels || []).some((m) => m.id === modelId);
+    deleteOnnxModel(modelId, onnxModelsDir(), s.customOnnxModels || []);
+    if (isCustom) {
+      const next: Settings = {
+        ...s,
+        customOnnxModels: (s.customOnnxModels || []).filter((m) => m.id !== modelId),
+        model: s.model === modelId ? '4xPurePhoto-RealPLSKR' : s.model,
+      };
+      writeJson(settingsFile(), next);
+      send('settings-updated', next);
+    }
+    const latest = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    return { models: listDownloadedOnnxModels(onnxModelsDir(), latest.customOnnxModels || []), settings: latest };
+  });
+  ipcMain.handle('onnx:pick-custom', async () => {
+    const r = await dialog.showOpenDialog({
+      title: 'Select custom .onnx model',
+      filters: [{ name: 'ONNX Model', extensions: ['onnx'] }],
+      properties: ['openFile'],
+    });
+    if (r.canceled || !r.filePaths[0]) return null;
+    return { srcPath: r.filePaths[0], fileName: path.basename(r.filePaths[0]) };
+  });
+  ipcMain.handle('onnx:import-custom', async (_e, srcPath: string, scale: 2 | 3 | 4, displayName: string) => {
+    const spec = await importCustomOnnxModel(srcPath, scale, displayName, onnxModelsDir());
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const existing = (s.customOnnxModels || []).filter((m) => m.id !== spec.id);
+    const next: Settings = {
+      ...s,
+      customOnnxModels: [...existing, spec],
+      model: spec.id,
+    };
+    writeJson(settingsFile(), next);
+    send('settings-updated', next);
+    return {
+      spec,
+      settings: next,
+      models: listDownloadedOnnxModels(onnxModelsDir(), next.customOnnxModels || []),
+    };
+  });
+
   ipcMain.handle('queue:get', () => normalizeRestoredJobs(readArrayJson<Job>(queueFile())));
   ipcMain.handle('queue:set', (_e, jobs: Job[]) => {
     const stripped = jobs.map(
-      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize }) => ({
+      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize, engine, provider }) => ({
         id,
         input,
         output,
@@ -509,6 +726,8 @@ app.whenReady().then(() => {
         flaggedTiles,
         rerunTiles,
         usedTileSize,
+        engine,
+        provider,
       }),
     );
     writeJson(queueFile(), stripped);
@@ -593,12 +812,14 @@ app.whenReady().then(() => {
   ipcMain.handle('queue:cancel', () => {
     cancelledAll = true;
     current?.kill();
+    if (currentWorker) void currentWorker.terminate();
     return true;
   });
   ipcMain.handle('job:cancel', (_e, jobId: string) => {
     cancelledJobIds.add(jobId);
-    if (currentJobId === jobId && current) {
-      current.kill();
+    if (currentJobId === jobId) {
+      if (current) current.kill();
+      if (currentWorker) void currentWorker.terminate();
     } else {
       send('job-status', { id: jobId, status: 'cancelled', progress: undefined, etaSeconds: undefined });
     }
@@ -624,7 +845,9 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   cancelledAll = true;
   downloadAbort?.abort();
+  onnxDownloadAbort?.abort();
   current?.kill();
+  if (currentWorker) void currentWorker.terminate();
 });
 
 app.on('window-all-closed', () => {

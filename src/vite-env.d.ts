@@ -1,5 +1,30 @@
 /// <reference types="vite/client" />
 import type { HistoryEntry, ImageStat, Job, JobStatus, Settings } from './lib/engine';
+import type { EngineKind, ModelSpec } from './lib/models';
+
+export interface OnnxDownloadProgress {
+  modelId: string;
+  stage: 'downloading' | 'verifying' | 'done' | 'error' | 'cancelled';
+  percent: number;
+  receivedBytes?: number;
+  totalBytes?: number;
+  resumedBytes?: number;
+  filePath?: string;
+  message?: string;
+}
+
+export interface OnnxModelStatus {
+  id: string;
+  displayName: string;
+  fileName: string;
+  filePath: string;
+  downloaded: boolean;
+  bytes: number;
+  expectedBytes?: number;
+  sha256?: string;
+  sha256Verified: boolean;
+  isCustom: boolean;
+}
 
 export interface EngineDownloadProgress {
   stage: 'downloading' | 'extracting' | 'done' | 'error' | 'cancelled';
@@ -28,6 +53,8 @@ export interface JobStatusEvent {
   flaggedTiles?: number[];
   rerunTiles?: number[];
   usedTileSize?: number;
+  engine?: EngineKind;
+  provider?: string;
 }
 
 export interface XscalarBridge {
@@ -36,6 +63,16 @@ export interface XscalarBridge {
   detectEngine(): Promise<EngineDetectionResult>;
   downloadEngine(): Promise<{ exePath: string; settings: Settings }>;
   cancelEngineDownload(): Promise<boolean>;
+  listOnnxModels?(): Promise<OnnxModelStatus[]>;
+  downloadOnnxModel?(modelId: string): Promise<{ filePath: string; models: OnnxModelStatus[] }>;
+  cancelOnnxDownload?(): Promise<boolean>;
+  deleteOnnxModel?(modelId: string): Promise<{ models: OnnxModelStatus[]; settings: Settings }>;
+  pickCustomOnnx?(): Promise<{ srcPath: string; fileName: string } | null>;
+  importCustomOnnx?(
+    srcPath: string,
+    scale: 2 | 3 | 4,
+    displayName: string,
+  ): Promise<{ spec: ModelSpec; settings: Settings; models: OnnxModelStatus[] }>;
   getQueue(): Promise<Job[]>;
   setQueue(jobs: Job[]): Promise<boolean>;
   getHistory(): Promise<HistoryEntry[]>;
@@ -62,6 +99,7 @@ export interface XscalarBridge {
   onSettingsUpdated?(cb: (s: Settings) => void): () => void;
   onQueueDone(cb: () => void): () => void;
   onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
+  onOnnxDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
 }
 
 declare global {

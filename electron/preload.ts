@@ -12,6 +12,13 @@ contextBridge.exposeInMainWorld('xscalar', {
   detectEngine: () => ipcRenderer.invoke('engine:detect'),
   downloadEngine: () => ipcRenderer.invoke('engine:download'),
   cancelEngineDownload: () => ipcRenderer.invoke('engine:cancel-download'),
+  listOnnxModels: () => ipcRenderer.invoke('onnx:list-models'),
+  downloadOnnxModel: (modelId: string) => ipcRenderer.invoke('onnx:download-model', modelId),
+  cancelOnnxDownload: () => ipcRenderer.invoke('onnx:cancel-download'),
+  deleteOnnxModel: (modelId: string) => ipcRenderer.invoke('onnx:delete-model', modelId),
+  pickCustomOnnx: () => ipcRenderer.invoke('onnx:pick-custom'),
+  importCustomOnnx: (srcPath: string, scale: 2 | 3 | 4, displayName: string) =>
+    ipcRenderer.invoke('onnx:import-custom', srcPath, scale, displayName),
   getQueue: () => ipcRenderer.invoke('queue:get'),
   setQueue: (jobs: unknown) => ipcRenderer.invoke('queue:set', jobs),
   getHistory: () => ipcRenderer.invoke('history:get'),
@@ -38,4 +45,5 @@ contextBridge.exposeInMainWorld('xscalar', {
   onSettingsUpdated: (cb: (s: unknown) => void) => subscribe<unknown>('settings-updated', cb),
   onQueueDone: (cb: () => void) => subscribe<void>('queue-done', () => cb()),
   onEngineDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('engine-download-progress', cb),
+  onOnnxDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('onnx-download-progress', cb),
 });
