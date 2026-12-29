@@ -237,7 +237,7 @@ export function QueueSidebar({
                           {it.status === 'running' && it.etaSeconds != null
                             ? `ETA ${formatDuration(it.etaSeconds)}`
                             : (it.status === 'done' && it.elapsedMs != null)
-                              ? formatDuration(it.elapsedMs / 1000)
+                              ? `${it.provider ? `${it.provider} · ` : ''}${formatDuration(it.elapsedMs / 1000)}`
                               : ''}
                         </span>
                       </div>

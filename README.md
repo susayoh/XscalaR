@@ -2,9 +2,11 @@
 
 AI image upscaler workstation for Windows. Built with Electron, React, TypeScript, Vite, and Tailwind CSS — styled in a warm charcoal, editorial FrameTrace-Pro palette.
 
-Powered by [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) NCNN/Vulkan — runs locally on AMD, NVIDIA, and Intel GPUs with no CUDA or Python required.
+Supports **two local GPU engines** side-by-side in a unified model picker:
+- **ONNX Runtime + DirectML** (`onnxruntime-node` + `sharp`): Runs modern OpenModelDB models (`RealPLKSR`, `DAT2`) on AMD, Intel, and NVIDIA DirectX 12 GPUs — with automatic CPU fallback if DirectML initialization fails.
+- **Real-ESRGAN NCNN/Vulkan**: Runs classic `realesrgan-ncnn-vulkan` models on AMD, NVIDIA, and Intel GPUs with zero Python or CUDA required.
 
-> Engine binaries and model weights are **never** committed to this repository. Download them in-app via **Settings → Download engine** or manually from the Real-ESRGAN releases page.
+> Engine binaries and model weights are **never** committed to this repository. ONNX models download automatically on first use (or from **Settings**) into `userData/models/onnx/`, verified by size and SHA-256.
 
 ## Screenshots
 
@@ -63,6 +65,28 @@ On first launch, XscalaR automatically checks common locations for `realesrgan-n
 - **Auto-detect**: Re-scans `userData/engine`, `./engine/`, `PATH`, `Downloads`, and drive roots.
 - **Browse exe…**: Point manually to your `realesrgan-ncnn-vulkan.exe` (keep the `models/` folder in the same directory).
 
+### 3. ONNX Models (DirectML / CPU)
+
+ONNX models require Windows 10/11 with a **DirectX 12-compatible GPU driver** (AMD, Intel, or NVIDIA) for DirectML acceleration; if DirectML session creation fails, XscalaR automatically falls back to CPU and logs which provider actually ran.
+
+Models download on first use (or via **Settings → ONNX Models**) with resume support, progress bar, cancel, and size/SHA-256 verification into:
+
+```text
+%APPDATA%\xscalar\models\onnx\
+```
+
+| Model | Arch | Scale / Precision | Size | License | Source |
+| --- | --- | --- | --- | --- | --- |
+| **4x PurePhoto RealPLKSR** *(default ONNX)* | RealPLKSR | 4x fp32 (opset 17) | ~29.9 MB | CC-BY-SA-4.0 | `huggingworld/onnx-image-models` (Hugging Face) |
+| **4x UltraSharpV2 Lite** | RealPLKSR | 4x fp32 (opset 17) | ~29.9 MB | **CC-BY-NC-SA-4.0** (Non-commercial) | `Kim2091/UltraSharpV2` (Hugging Face) |
+| **4x UltraSharpV2** | DAT2 | 4x fp32 (opset 17) | ~51.8 MB | **CC-BY-NC-SA-4.0** (Non-commercial) | `Kim2091/UltraSharpV2` (Hugging Face) |
+| **4x Nomos2 HQ DAT2** | DAT2 | 4x fp32 | ~52.9 MB | CC-BY-4.0 | `Phhofm/models` (GitHub Release) |
+
+- **Alpha handling (ONNX):** Alpha channels are **passed through** — RGB is upscaled by the ONNX model, any non-opaque alpha plane is resized separately with `sharp` Lanczos3, and then rejoined onto the output. Opaque images output RGB directly.
+- **FP32 default & FP16 gate:** Built-in ONNX models are fp32 only. FP16 DAT2/SR graphs are gated behind an explicit **Allow FP16 ONNX** warning toggle in Settings because fp16 can produce `NaN`/drift; all outputs are checked for non-finite values before writing.
+- **Custom `.onnx` models:** Open **Settings → ONNX Models → Add custom .onnx model…**, pick your file, select scale (`2x`/`3x`/`4x`), and it is copied and SHA-256 indexed inside `userData/models/onnx/`.
+- **Presets & retries:** **Quality** sets `tile 256 / overlap 32px`; **Fast** sets `tile 384 / overlap 16px`. On DirectML OOM or invalid/black output, failed tiles automatically retry at half tile size (`512 → 256 → 128 → 64`) before failing and preserving completed tiles for resume.
+
 ## Usage
 
 - Drag images or folders into the window, click **Open images** / **Open folder**, press `Ctrl+O`, or paste an image from the clipboard with `Ctrl+V`.
@@ -97,4 +121,6 @@ npm run dist            # Build portable Windows exe via electron-builder
 ## Credits & License
 
 - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al. (BSD-3-Clause). NCNN/Vulkan port based on Tencent ncnn.
+- [ONNX Runtime](https://onnxruntime.ai/) (`onnxruntime-node`, MIT) with DirectML execution provider, and [sharp](https://sharp.pixelplumbing.com/) (Apache-2.0) for image decode/encode.
+- ONNX models (downloaded on demand, never bundled): `4xPurePhoto-RealPLSKR` (CC-BY-SA-4.0, mirrored by `huggingworld/onnx-image-models`), `4x-UltraSharpV2` & `4x-UltraSharpV2_Lite` by Kim2091 (CC-BY-NC-SA-4.0, non-commercial), `4xNomos2_hq_dat2` by Phhofm (CC-BY-4.0).
 - XscalaR: MIT License. Model binaries and the NCNN executable are **not** bundled in this repository.

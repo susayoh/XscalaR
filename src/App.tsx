@@ -3,15 +3,25 @@ import {
   clampJpgQuality,
   DEFAULT_SETTINGS,
   effectiveScale,
+  formatBytes,
   formatOutputName,
-  MODELS,
   normalizeThreads,
   outputPath,
   removeCompleted,
   reorderItems,
 } from './lib/engine';
-import type { Format, HistoryEntry, Model, Settings } from './lib/engine';
-import type { EngineDownloadProgress } from './vite-env';
+import type { Format, HistoryEntry, Settings } from './lib/engine';
+import {
+  engineForModel,
+  NCNN_MODELS,
+  ONNX_MODELS,
+  ONNX_OVERLAP_OPTIONS,
+  ONNX_PRESETS,
+  ONNX_TILE_OPTIONS,
+  resolveModel,
+} from './lib/models';
+import type { OnnxProvider } from './lib/models';
+import type { EngineDownloadProgress, OnnxDownloadProgress, OnnxModelStatus } from './vite-env';
 import { CompareViewer } from './components/CompareViewer';
 import { QueueSidebar } from './components/QueueSidebar';
 import type { QueueItem } from './components/QueueSidebar';
@@ -40,6 +50,8 @@ export default function App() {
   const [engineExists, setEngineExists] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<EngineDownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [onnxModels, setOnnxModels] = useState<OnnxModelStatus[]>([]);
+  const [onnxDownload, setOnnxDownload] = useState<OnnxDownloadProgress | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const settingsRef = useRef(settings);
@@ -47,7 +59,7 @@ export default function App() {
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const hydratedQueueRef = useRef(false);
-  const activeRunMetaRef = useRef<{ ids: string[]; model: Model; scale: 2 | 3 | 4; format: Format; nameTemplate: string } | null>(null);
+  const activeRunMetaRef = useRef<{ ids: string[]; model: string; scale: 2 | 3 | 4; format: Format; nameTemplate: string } | null>(null);
   const persistTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -128,6 +140,7 @@ export default function App() {
       }
     });
     void b.getHistory().then(setHistory);
+    if (b.listOnnxModels) void b.listOnnxModels().then(setOnnxModels);
     void b.getQueue().then((restored) => {
       hydratedQueueRef.current = true;
       if (restored.length) {
@@ -159,6 +172,8 @@ export default function App() {
                 flaggedTiles: s.flaggedTiles ?? it.flaggedTiles,
                 rerunTiles: s.rerunTiles ?? it.rerunTiles,
                 usedTileSize: s.usedTileSize ?? it.usedTileSize,
+                engine: s.engine ?? it.engine,
+                provider: s.provider ?? it.provider,
               }
             : it,
         ),
@@ -216,12 +231,22 @@ export default function App() {
       }
     });
 
+    const offOnnxDownload = b.onOnnxDownloadProgress
+      ? b.onOnnxDownloadProgress((p) => {
+          setOnnxDownload(p);
+          if (p.stage === 'done' && b.listOnnxModels) {
+            void b.listOnnxModels().then(setOnnxModels);
+          }
+        })
+      : () => {};
+
     return () => {
       offLog();
       offJobStatus();
       offSettingsUpdated();
       offQueueDone();
       offDownload();
+      offOnnxDownload();
     };
   }, [hydrateItemAssets, loadImageUrl, refreshEngineExists, showNotice]);
 
@@ -301,7 +326,8 @@ export default function App() {
     const b = bridge();
     if (!b) return;
     const s = settingsRef.current;
-    if (!s.exePath || !(await b.fileExists(s.exePath))) {
+    const isOnnx = engineForModel(s.model, s.customOnnxModels || []) === 'onnx';
+    if (!isOnnx && (!s.exePath || !(await b.fileExists(s.exePath)))) {
       setSettingsOpen(true);
       setLog((l) => [...l, 'Configure realesrgan-ncnn-vulkan.exe first (auto-detect, browse, or download).']);
       return;
@@ -384,7 +410,8 @@ export default function App() {
       const target = itemsRef.current.find((i) => i.id === id);
       if (!target || !target.resumeDir) return;
       const s = settingsRef.current;
-      if (!s.exePath || !(await b.fileExists(s.exePath))) {
+      const isOnnx = engineForModel(s.model, s.customOnnxModels || []) === 'onnx';
+      if (!isOnnx && (!s.exePath || !(await b.fileExists(s.exePath)))) {
         setSettingsOpen(true);
         return;
       }
@@ -459,6 +486,11 @@ export default function App() {
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
   const compact = settings.density === 'compact';
 
+  const activeEngine = engineForModel(settings.model, settings.customOnnxModels || []);
+  const activeModelSpec = resolveModel(settings.model, settings.customOnnxModels || []);
+  const activeOnnxStatus = onnxModels.find((m) => m.id === settings.model);
+  const engineBadgeReady = activeEngine === 'onnx' ? true : engineExists;
+
   const finalScale = effectiveScale(settings);
   const scaleLabel = settings.postDownscale ? '4x→2x' : `${settings.scale}x`;
   const previewFilename = sel
@@ -495,18 +527,26 @@ export default function App() {
           Xscala<span className="text-[#D97757]">R</span>
         </span>
         <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/15 border border-[#D4A853]/50 text-[10px] font-mono text-[#D4A853]">
-          Real-ESRGAN · NCNN/Vulkan
+          {activeEngine === 'onnx'
+            ? `ONNX Runtime · ${settings.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
+            : 'Real-ESRGAN · NCNN/Vulkan'}
         </span>
         <button
           onClick={() => setSettingsOpen(true)}
-          title={settings.exePath || 'Click to configure Real-ESRGAN engine'}
+          title={activeEngine === 'onnx' ? 'ONNX Runtime DirectML/CPU engine' : settings.exePath || 'Click to configure Real-ESRGAN engine'}
           className={`px-2 py-0.5 rounded-full text-[10px] font-mono border cursor-pointer transition-colors ${
-            engineExists
+            engineBadgeReady
               ? 'bg-[#6B9E78]/10 border-[#6B9E78]/40 text-[#6B9E78] hover:bg-[#6B9E78]/20'
               : 'bg-amber-400/10 border-amber-400/40 text-amber-300 hover:bg-amber-400/20'
           }`}
         >
-          {engineExists ? '● Engine ready' : '○ Set engine'}
+          {activeEngine === 'onnx'
+            ? activeOnnxStatus?.downloaded
+              ? '● Model ready'
+              : '○ Auto-download'
+            : engineExists
+              ? '● Engine ready'
+              : '○ Set engine'}
         </button>
 
         {notice && (
@@ -653,14 +693,64 @@ export default function App() {
             <select
               className={fieldCls + ' mt-1'}
               value={settings.model}
-              onChange={(e) => save({ ...settings, model: e.target.value as Model })}
+              onChange={(e) => save({ ...settings, model: e.target.value })}
             >
-              {MODELS.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
+              <optgroup label="ONNX (DirectML / CPU)">
+                {ONNX_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [ONNX] {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                  </option>
+                ))}
+                {(settings.customOnnxModels || []).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [ONNX Custom] {m.displayName}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="NCNN / Vulkan">
+                {NCNN_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [NCNN] {m.displayName}
+                  </option>
+                ))}
+              </optgroup>
             </select>
+            {activeModelSpec && (
+              <div className="text-[10px] text-[#6E6A63] mt-1 leading-snug">
+                {activeModelSpec.architecture} ·{' '}
+                <span className={activeModelSpec.nonCommercial ? 'text-amber-300' : 'text-[#A6A29A]'}>
+                  {activeModelSpec.license}
+                </span>
+              </div>
+            )}
+            {activeEngine === 'onnx' && activeModelSpec && !activeOnnxStatus?.downloaded && (
+              <div className="mt-1.5 space-y-1">
+                {onnxDownload?.modelId === activeModelSpec.id &&
+                (onnxDownload.stage === 'downloading' || onnxDownload.stage === 'verifying') ? (
+                  <>
+                    <div className="flex justify-between text-[9px] font-mono text-[#A6A29A]">
+                      <span>{onnxDownload.stage === 'verifying' ? 'Verifying…' : `${onnxDownload.percent}%`}</span>
+                      <button
+                        onClick={() => void bridge()?.cancelOnnxDownload?.()}
+                        className="text-amber-300 hover:underline cursor-pointer"
+                      >
+                        cancel
+                      </button>
+                    </div>
+                    <div className="h-1 rounded-full bg-[#141311] overflow-hidden">
+                      <div className="h-full bg-[#D97757]" style={{ width: `${Math.max(4, onnxDownload.percent)}%` }} />
+                    </div>
+                  </>
+                ) : (
+                  <button
+                    className={btn + ' w-full justify-center !py-1 !text-[10px]'}
+                    onClick={() => void bridge()?.downloadOnnxModel?.(activeModelSpec.id).then((r) => setOnnxModels(r.models))}
+                  >
+                    Download ({formatBytes(activeModelSpec.expectedBytes)})
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -727,82 +817,155 @@ export default function App() {
             )}
           </div>
 
-          <div>
-            <div className={labelCls}>Tile & VRAM</div>
-            <div className="flex flex-wrap gap-1 mt-1">
-              {[64, 100, 128, 200, 256].map((preset) => (
+          {activeEngine === 'onnx' ? (
+            <div>
+              <div className={labelCls}>ONNX Tile & Provider</div>
+              <div className="mt-1">
+                <select
+                  className={fieldCls + ' !py-1'}
+                  value={settings.onnxProvider}
+                  onChange={(e) => save({ ...settings, onnxProvider: e.target.value as OnnxProvider })}
+                >
+                  <option value="dml">DirectML (GPU)</option>
+                  <option value="cpu">CPU fallback</option>
+                </select>
+              </div>
+              <div className="flex gap-1 mt-1.5">
                 <button
-                  key={preset}
-                  onClick={() => save({ ...settings, tileSize: preset })}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                    settings.tileSize === preset
+                  onClick={() =>
+                    save({ ...settings, onnxTileSize: ONNX_PRESETS.quality.tileSize, onnxOverlap: ONNX_PRESETS.quality.overlap })
+                  }
+                  className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                    settings.onnxTileSize === 256 && settings.onnxOverlap === 32
                       ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
-                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
+                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
                   }`}
                 >
-                  {preset}
+                  Quality
                 </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5 mt-1.5">
-              <span className="text-[10px] font-mono text-[#A6A29A] shrink-0">-j</span>
-              <input
-                type="text"
-                className={fieldCls + ' !py-1'}
-                value={settings.threads}
-                onChange={(e) => save({ ...settings, threads: e.target.value })}
-                onBlur={(e) => save({ ...settings, threads: normalizeThreads(e.target.value) })}
-              />
-            </div>
-            <div className="space-y-1 mt-2">
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={settings.qualityMode}
-                  onChange={(e) =>
-                    save({
-                      ...settings,
-                      qualityMode: e.target.checked,
-                      ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 64, tileSize: 256, threads: '1:1:1', tta: true } : {}),
-                    })
+                <button
+                  onClick={() =>
+                    save({ ...settings, onnxTileSize: ONNX_PRESETS.fast.tileSize, onnxOverlap: ONNX_PRESETS.fast.overlap })
                   }
-                  className="accent-[#D97757] w-3.5 h-3.5"
-                />
-                <span className="text-[11px] text-[#ECEAE4] font-medium">Quality Mode</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={settings.overlappedTiling || settings.qualityMode}
-                  disabled={settings.qualityMode}
-                  onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
-                  className="accent-[#D97757] w-3.5 h-3.5"
-                />
-                <span className="text-[11px] text-[#A6A29A]">
-                  Overlapped tiling ({settings.qualityMode ? 64 : settings.tileOverlap}px)
-                </span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={settings.shiftedPass}
-                  onChange={(e) => save({ ...settings, shiftedPass: e.target.checked })}
-                  className="accent-[#D97757] w-3.5 h-3.5"
-                />
-                <span className="text-[11px] text-[#A6A29A]">Shifted Pass 2 (blend)</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={settings.tta || settings.qualityMode}
-                  disabled={settings.qualityMode}
-                  onChange={(e) => save({ ...settings, tta: e.target.checked })}
-                  className="accent-[#D97757] w-3.5 h-3.5"
-                />
-                <span className="text-[11px] text-[#A6A29A]">TTA quality mode (-x)</span>
-              </label>
+                  className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                    settings.onnxTileSize === 384 && settings.onnxOverlap === 16
+                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
+                  }`}
+                >
+                  Fast
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1 mt-1.5">
+                {ONNX_TILE_OPTIONS.map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => save({ ...settings, onnxTileSize: t })}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                      settings.onnxTileSize === t
+                        ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                        : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 mt-1.5">
+                <span className="text-[10px] font-mono text-[#A6A29A]">ov</span>
+                {ONNX_OVERLAP_OPTIONS.map((ov) => (
+                  <button
+                    key={ov}
+                    onClick={() => save({ ...settings, onnxOverlap: ov })}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                      settings.onnxOverlap === ov
+                        ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                        : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
+                    }`}
+                  >
+                    {ov}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div>
+              <div className={labelCls}>Tile & VRAM</div>
+              <div className="flex flex-wrap gap-1 mt-1">
+                {[64, 100, 128, 200, 256].map((preset) => (
+                  <button
+                    key={preset}
+                    onClick={() => save({ ...settings, tileSize: preset })}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                      settings.tileSize === preset
+                        ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                        : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5 mt-1.5">
+                <span className="text-[10px] font-mono text-[#A6A29A] shrink-0">-j</span>
+                <input
+                  type="text"
+                  className={fieldCls + ' !py-1'}
+                  value={settings.threads}
+                  onChange={(e) => save({ ...settings, threads: e.target.value })}
+                  onBlur={(e) => save({ ...settings, threads: normalizeThreads(e.target.value) })}
+                />
+              </div>
+              <div className="space-y-1 mt-2">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.qualityMode}
+                    onChange={(e) =>
+                      save({
+                        ...settings,
+                        qualityMode: e.target.checked,
+                        ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 64, tileSize: 256, threads: '1:1:1', tta: true } : {}),
+                      })
+                    }
+                    className="accent-[#D97757] w-3.5 h-3.5"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4] font-medium">Quality Mode</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.overlappedTiling || settings.qualityMode}
+                    disabled={settings.qualityMode}
+                    onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5"
+                  />
+                  <span className="text-[11px] text-[#A6A29A]">
+                    Overlapped tiling ({settings.qualityMode ? 64 : settings.tileOverlap}px)
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.shiftedPass}
+                    onChange={(e) => save({ ...settings, shiftedPass: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5"
+                  />
+                  <span className="text-[11px] text-[#A6A29A]">Shifted Pass 2 (blend)</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.tta || settings.qualityMode}
+                    disabled={settings.qualityMode}
+                    onChange={(e) => save({ ...settings, tta: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5"
+                  />
+                  <span className="text-[11px] text-[#A6A29A]">TTA quality mode (-x)</span>
+                </label>
+              </div>
+            </div>
+          )}
 
           <div>
             <div className={labelCls}>Output</div>
@@ -849,12 +1012,42 @@ export default function App() {
           engineExists={engineExists}
           downloadProgress={downloadProgress}
           downloading={downloading}
+          onnxModels={onnxModels}
+          onnxDownload={onnxDownload}
           onSave={save}
           onClose={() => setSettingsOpen(false)}
           onPickExe={() => void bridge()?.pickExe().then((p) => p && save({ ...settings, exePath: p }))}
           onDetectEngine={handleDetectEngine}
           onDownloadEngine={() => void handleDownloadEngine()}
           onCancelDownload={() => void bridge()?.cancelEngineDownload()}
+          onDownloadOnnx={(id) => {
+            void bridge()
+              ?.downloadOnnxModel?.(id)
+              .then((r) => {
+                setOnnxModels(r.models);
+                showNotice('ONNX model downloaded & verified.');
+              })
+              .catch((err) => showNotice(`Download error: ${err instanceof Error ? err.message : err}`));
+          }}
+          onCancelOnnxDownload={() => void bridge()?.cancelOnnxDownload?.()}
+          onDeleteOnnx={(id) => {
+            void bridge()
+              ?.deleteOnnxModel?.(id)
+              .then((r) => {
+                setOnnxModels(r.models);
+                setSettings(r.settings);
+                showNotice('ONNX model removed.');
+              });
+          }}
+          onAddCustomOnnx={async () => (await bridge()?.pickCustomOnnx?.()) ?? null}
+          onConfirmCustomOnnx={async (srcPath, scale, displayName) => {
+            const res = await bridge()?.importCustomOnnx?.(srcPath, scale, displayName);
+            if (res) {
+              setSettings(res.settings);
+              setOnnxModels(res.models);
+              showNotice(`Imported ${res.spec.displayName}.`);
+            }
+          }}
           onPickOutputFolder={() => void bridge()?.pickFolder().then((p) => p && save({ ...settings, outputDir: p }))}
         />
       )}
