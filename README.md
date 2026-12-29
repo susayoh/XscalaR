@@ -8,16 +8,17 @@ Powered by [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) NCNN/Vulkan —
 
 ## Screenshots
 
-| Main Workstation (Before/After Slider) | Side-by-Side (Synced Zoom/Pan) | Settings View |
+| Main Workstation (Before/After Slider) | Circular 5x Loupe Magnifier | Side-by-Side (Synced Zoom/Pan) |
 | --- | --- | --- |
-| ![XscalaR workstation with before/after slider](docs/screenshot-main.png) | ![XscalaR side-by-side comparison](docs/screenshot-side-by-side.png) | ![XscalaR Settings view](docs/screenshot-settings.png) |
+| ![XscalaR workstation with before/after slider](docs/screenshot-main.png) | ![XscalaR 5x loupe magnifier over split](docs/screenshot-loupe.png) | ![XscalaR side-by-side comparison](docs/screenshot-side-by-side.png) |
 
 ## Features (v1)
 
 - **Automatic Engine Detection & In-App Download**: Automatically searches `userData/engine`, `./engine/`, system `PATH`, `Downloads`, and common drive-root `realesrgan-ncnn-vulkan-*` folders on first run. Still lets you override manually or click **Download engine** in Settings to fetch the official Windows release zip directly into `userData/engine` with progress and cancel support.
-- **Dedicated Settings View (`Ctrl+,`)**: Configure engine path, default model/scale/format, **post-downscale (`4x → 2x`)**, **JPG quality (`50–100%`)**, tile size, output folder, naming templates, skip-existing behavior, and UI density (`Comfortable` / `Compact`). All settings persist automatically to `userData/settings.json`.
+- **Overlapped Tiling & VRAM Reliability**: Splits large images into overlapping macro-tiles (`64–128px` overlap), upscales each tile with `-j 1:1:1` (configurable) and optional **TTA (`-x`)**, and cosine-feather-blends overlap seams to eliminate blurry tile seams and block inconsistency. Detects `vkAllocateMemory` / `vkQueueSubmit` errors even when the exe exits `0`, automatically retries halving tile size (`0 → 256 → 128 → 64 → 32`), and validates outputs against near-black, near-grey, or empty transparent results.
+- **Dedicated Settings View (`Ctrl+,`)**: Configure engine path, default model/scale/format, **post-downscale (`4x → 2x`)**, **JPG quality (`50–100%`)**, tile presets (`Auto`, `64`, `100`, `128`, `200`, `256`, `512`), thread count (`-j`), overlapped tiling (`64/96/128px`), TTA (`-x`), output folder, naming templates, skip-existing behavior, and UI density (`Comfortable` / `Compact`). All settings persist automatically to `userData/settings.json`.
 - **Live Progress, ETA & Per-Item Cancel**: Parses Real-ESRGAN NCNN stderr progress percentages, computes live ETA, and lets you cancel individual queued/running items without aborting the entire queue (or **Cancel All** via `Esc`).
-- **Polished Before/After Compare Viewer**: Draggable split slider, `←` / `→` keyboard nudge (`Shift` for 10% steps), **Side-by-side** mode rendering before/after at identical displayed height with synced zoom & pan, `Fit` by default, native `100%` zoom, solid charcoal `#141311` background (checkerboard only when the image actually contains transparency), and double-click `Fit` ↔ `100%`.
+- **Polished Before/After Compare Viewer & Loupe**: Draggable split slider, `←` / `→` keyboard nudge (`Shift` for 10% steps), **Side-by-side** mode rendering before/after at identical displayed height with synced zoom & pan, `Fit` by default, native `100%` zoom, solid charcoal `#141311` background (checkerboard only when the image actually contains transparency), and a circular **`2x–8x` Loupe magnifier** (default `5x`, `L` to toggle, `Esc` to close) with matching before/after split inside the lens in both Slider and Side-by-side modes.
 - **Persistent Queue**: Drag-and-drop rows to reorder, remove individual items, **Remove done**, and automatically persist/restore queue state across restarts (`userData/queue.json`).
 - **Output Naming Templates & Skip Existing**: Customize filenames with `{name}`, `{scale}`, `{model}`, `{format}` / `{ext}` (default `{name}_x{scale}_{model}`), with live preview and optional skip-existing toggle.
 - **Recent Jobs Panel**: Browse past runs with completion counts and click **Re-open** to reload a batch into the queue and preview.
@@ -78,7 +79,8 @@ On first launch, XscalaR automatically checks common locations for `realesrgan-n
 | `Ctrl+V` | Paste image from clipboard |
 | `Ctrl+,` | Toggle Settings view |
 | `←` / `→` | Nudge before/after slider by 2% (`Shift` = 10%) |
-| `Esc` | Close Settings or cancel running queue |
+| `L` | Toggle circular loupe magnifier (`2x–8x`) |
+| `Esc` | Close loupe / Settings, or cancel running queue |
 
 ## Development
 
