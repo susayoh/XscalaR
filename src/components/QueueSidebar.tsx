@@ -1,0 +1,318 @@
+import React, { useState } from 'react';
+import { formatBytes, formatDuration } from '../lib/engine';
+import type { HistoryEntry, Job } from '../lib/engine';
+
+export interface QueueItem extends Job {
+  thumb?: string;
+  outThumb?: string;
+}
+
+interface QueueSidebarProps {
+  items: QueueItem[];
+  selectedId: string | null;
+  history: HistoryEntry[];
+  running: boolean;
+  compact: boolean;
+  onSelect: (id: string) => void;
+  onReorder: (fromIndex: number, toIndex: number) => void;
+  onRemoveItem: (id: string) => void;
+  onCancelItem: (id: string) => void;
+  onRemoveDone: () => void;
+  onClearQueue: () => void;
+  onReopenHistory: (entry: HistoryEntry) => void;
+  onClearHistory: () => void;
+}
+
+const statusColor: Record<string, string> = {
+  queued: '#A6A29A',
+  running: '#E5A93C',
+  done: '#6B9E78',
+  skipped: '#7BA5B8',
+  error: '#f43f5e',
+  cancelled: '#6E6A63',
+};
+
+const DND_MIME = 'application/x-xscalar-job';
+
+export function QueueSidebar({
+  items,
+  selectedId,
+  history,
+  running,
+  compact,
+  onSelect,
+  onReorder,
+  onRemoveItem,
+  onCancelItem,
+  onRemoveDone,
+  onClearQueue,
+  onReopenHistory,
+  onClearHistory,
+}: QueueSidebarProps) {
+  const [tab, setTab] = useState<'queue' | 'recent'>('queue');
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+
+  const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
+
+  const handleDragStart = (e: React.DragEvent<HTMLDivElement>, index: number) => {
+    setDragIndex(index);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData(DND_MIME, String(index));
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>, index: number) => {
+    if (!e.dataTransfer.types.includes(DND_MIME)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    setDropIndex(index);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>, targetIndex: number) => {
+    if (!e.dataTransfer.types.includes(DND_MIME)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const raw = e.dataTransfer.getData(DND_MIME);
+    const fromIndex = Number(raw);
+    if (Number.isInteger(fromIndex) && fromIndex !== targetIndex) {
+      onReorder(fromIndex, targetIndex);
+    }
+    setDragIndex(null);
+    setDropIndex(null);
+  };
+
+  const handleDragEnd = () => {
+    setDragIndex(null);
+    setDropIndex(null);
+  };
+
+  return (
+    <aside className={`${compact ? 'w-60' : 'w-[272px]'} shrink-0 bg-[#141311] border-r border-[#2A2824] flex flex-col min-h-0`}>
+      {/* Tab bar */}
+      <div className="flex border-b border-[#2A2824]">
+        <button
+          onClick={() => setTab('queue')}
+          className={`flex-1 py-2 text-[10px] font-mono uppercase tracking-wider font-semibold border-b-2 transition-colors cursor-pointer ${
+            tab === 'queue'
+              ? 'border-[#D97757] text-[#D97757] bg-[#181715]'
+              : 'border-transparent text-[#A6A29A] hover:text-[#ECEAE4]'
+          }`}
+        >
+          Queue ({items.length})
+        </button>
+        <button
+          onClick={() => setTab('recent')}
+          className={`flex-1 py-2 text-[10px] font-mono uppercase tracking-wider font-semibold border-b-2 transition-colors cursor-pointer ${
+            tab === 'recent'
+              ? 'border-[#D97757] text-[#D97757] bg-[#181715]'
+              : 'border-transparent text-[#A6A29A] hover:text-[#ECEAE4]'
+          }`}
+        >
+          Recent ({history.length})
+        </button>
+      </div>
+
+      {tab === 'queue' ? (
+        <>
+          <div className="px-2.5 py-1.5 flex items-center justify-between border-b border-[#2A2824]/60">
+            <span className="text-[10px] font-mono text-[#6E6A63]">Drag rows to reorder</span>
+            <div className="flex items-center gap-2">
+              <button
+                disabled={completedCount === 0}
+                className="text-[10px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                onClick={onRemoveDone}
+              >
+                remove done
+              </button>
+              <button
+                disabled={!items.length || running}
+                className="text-[10px] font-mono text-[#A6A29A] hover:text-rose-300 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                onClick={onClearQueue}
+              >
+                clear
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1.5">
+            {!items.length && (
+              <p className="text-xs text-[#A6A29A] px-1.5 py-6 text-center leading-relaxed">
+                Drag images or folders here, paste (Ctrl+V), or click <strong className="text-[#ECEAE4]">Open images</strong>.
+              </p>
+            )}
+
+            {items.map((it, idx) => {
+              const isSelected = selectedId === it.id;
+              const isRunning = it.status === 'running';
+              const showDropBefore = dropIndex === idx && dragIndex !== null && dragIndex > idx;
+              const showDropAfter = dropIndex === idx && dragIndex !== null && dragIndex < idx;
+
+              return (
+                <div
+                  key={it.id}
+                  draggable={!isRunning}
+                  onDragStart={(e) => handleDragStart(e, idx)}
+                  onDragOver={(e) => handleDragOver(e, idx)}
+                  onDrop={(e) => handleDrop(e, idx)}
+                  onDragEnd={handleDragEnd}
+                  onClick={() => onSelect(it.id)}
+                  className={`group relative rounded-md border transition-colors cursor-pointer ${
+                    compact ? 'p-1' : 'p-1.5'
+                  } ${
+                    isSelected
+                      ? 'bg-[#2C2A26] border-[#D97757]/60'
+                      : 'bg-[#22211E] border-[#312F2B] hover:bg-[#2C2A26]'
+                  } ${dragIndex === idx ? 'opacity-50' : ''} ${
+                    showDropBefore ? 'border-t-2 border-t-[#D97757]' : ''
+                  } ${showDropAfter ? 'border-b-2 border-b-[#D97757]' : ''}`}
+                >
+                  <div className="flex gap-2 items-center">
+                    {it.thumb ? (
+                      <img
+                        src={it.thumb}
+                        draggable={false}
+                        className={`${compact ? 'w-9 h-9' : 'w-11 h-11'} object-cover rounded shrink-0 border border-[#312F2B]`}
+                      />
+                    ) : (
+                      <div
+                        className={`${compact ? 'w-9 h-9' : 'w-11 h-11'} rounded bg-[#141311] border border-[#2A2824] shrink-0 grid place-items-center text-[9px] font-mono text-[#6E6A63]`}
+                      >
+                        IMG
+                      </div>
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs truncate flex-1 text-[#ECEAE4]">
+                          {it.input.split(/[\\/]/).pop()}
+                        </span>
+                        {(isRunning || (running && it.status === 'queued')) ? (
+                          <button
+                            title="Cancel this item"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCancelItem(it.id);
+                            }}
+                            className="text-[10px] font-mono px-1 rounded text-amber-300 hover:bg-amber-400/20 cursor-pointer shrink-0"
+                          >
+                            cancel
+                          </button>
+                        ) : (
+                          <button
+                            title="Remove from queue"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRemoveItem(it.id);
+                            }}
+                            className="opacity-0 group-hover:opacity-100 text-[11px] leading-none px-1 rounded text-[#A6A29A] hover:text-rose-300 hover:bg-rose-500/15 transition-opacity cursor-pointer shrink-0"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="text-[10px] font-mono text-[#A6A29A] truncate">
+                        {it.inStat?.width ? `${it.inStat.width}×${it.inStat.height}` : '—'} · {formatBytes(it.inStat?.bytes)}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1 mt-0.5">
+                        <span
+                          className="inline-flex items-center gap-1 text-[10px] font-mono truncate"
+                          style={{ color: statusColor[it.status] || '#A6A29A' }}
+                          title={it.error}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ background: statusColor[it.status] || '#A6A29A' }}
+                          />
+                          {it.status === 'running'
+                            ? `${Math.round(it.progress ?? 0)}%`
+                            : it.status}
+                          {it.status === 'error' && it.error ? `: ${it.error.slice(0, 22)}` : ''}
+                        </span>
+                        <span className="text-[9px] font-mono text-[#6E6A63] shrink-0">
+                          {it.status === 'running' && it.etaSeconds != null
+                            ? `ETA ${formatDuration(it.etaSeconds)}`
+                            : (it.status === 'done' && it.elapsedMs != null)
+                              ? formatDuration(it.elapsedMs / 1000)
+                              : ''}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {it.status === 'running' && (
+                    <div className="mt-1.5 h-1 rounded-full bg-[#141311] overflow-hidden">
+                      <div
+                        className="h-full bg-[#D97757] transition-all duration-150"
+                        style={{ width: `${Math.max(2, Math.min(100, it.progress ?? 0))}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="px-2.5 py-1.5 flex items-center justify-between border-b border-[#2A2824]/60">
+            <span className="text-[10px] font-mono text-[#6E6A63]">Click a run to re-open</span>
+            <button
+              disabled={!history.length}
+              onClick={onClearHistory}
+              className="text-[10px] font-mono text-[#A6A29A] hover:text-rose-300 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+            >
+              clear
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1.5">
+            {!history.length && (
+              <p className="text-xs text-[#A6A29A] px-1.5 py-6 text-center">
+                No completed runs yet.
+              </p>
+            )}
+
+            {history.map((h, i) => {
+              const hasItems = Boolean(h.items && h.items.length > 0);
+              return (
+                <button
+                  key={h.id || `${h.at}-${i}`}
+                  disabled={!hasItems}
+                  onClick={() => hasItems && onReopenHistory(h)}
+                  className={`w-full text-left rounded-md border border-[#312F2B] bg-[#22211E] hover:bg-[#2C2A26] transition-colors ${
+                    compact ? 'p-1.5' : 'p-2'
+                  } ${hasItems ? 'cursor-pointer' : 'opacity-60 cursor-default'}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-[#ECEAE4]">
+                      {h.count} image{h.count === 1 ? '' : 's'} · x{h.scale}
+                    </span>
+                    {hasItems && (
+                      <span className="text-[10px] font-mono text-[#D97757]">Re-open</span>
+                    )}
+                  </div>
+                  <div className="text-[10px] font-mono text-[#A6A29A] truncate mt-0.5">
+                    {h.model}{h.format ? ` · ${h.format}` : ''}
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-[#6E6A63] mt-0.5">
+                    <span>{new Date(h.at).toLocaleString()}</span>
+                    {(h.completed != null || h.failed != null) && (
+                      <span>
+                        <span className="text-[#6B9E78]">{h.completed ?? 0}✓</span>
+                        {(h.skipped ?? 0) > 0 && <span className="text-[#7BA5B8] ml-1">{h.skipped}⤳</span>}
+                        {(h.failed ?? 0) > 0 && <span className="text-rose-400 ml-1">{h.failed}✕</span>}
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </aside>
+  );
+}

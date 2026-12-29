@@ -1,11 +1,68 @@
-@tailwind base; @tailwind components; @tailwind utilities;
-/* Mirrors FrameTrace-Pro theme (susayoh/FrameTrace-Pro src/index.css) */
-:root { --font-display: 'Source Serif 4', Georgia, serif; --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif; --font-mono: 'IBM Plex Mono', monospace; }
-body { background: #1A1917; color: #ECEAE4; font-family: var(--font-sans); letter-spacing: -0.005em; }
-.font-serif-editorial { font-family: var(--font-display); letter-spacing: -0.015em; }
-.font-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: #141311; }
-::-webkit-scrollbar-thumb { background: #33312C; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #47443D; }
-select, input { outline: none; } select:focus, input:focus { border-color: #D97757 !important; }
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Mirrors FrameTrace-Pro theme */
+:root {
+  --font-display: 'Source Serif 4', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', Consolas, monospace;
+}
+
+body {
+  background: #1a1917;
+  color: #eceae4;
+  font-family: var(--font-sans);
+  letter-spacing: -0.005em;
+  overflow: hidden;
+}
+
+.font-serif-editorial {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.checker-bg {
+  background-color: #141311;
+  background-image:
+    linear-gradient(45deg, #1d1c19 25%, transparent 25%),
+    linear-gradient(-45deg, #1d1c19 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1d1c19 75%),
+    linear-gradient(-45deg, transparent 75%, #1d1c19 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #141311;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #33312c;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #47443d;
+}
+
+select,
+input,
+button {
+  outline: none;
+}
+
+select:focus,
+input:focus {
+  border-color: #d97757 !important;
+}
