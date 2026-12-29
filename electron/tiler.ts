@@ -5,18 +5,28 @@ import * as os from 'os';
 import * as path from 'path';
 import * as zlib from 'zlib';
 import {
+  auditTileSharpness,
   buildArgs,
   clampOverlap,
   computePixelStats,
+  computeShiftedTileGrid,
   computeTileGrid,
   detectVulkanError,
   featherAlpha,
   Format,
   isProgressOnlyLine,
+  laplacianVariance,
+  meanAbsLumaDiff,
   nextFallbackTileSize,
+  normalizeThreads,
+  parseGpuName,
   parseProgress,
   PixelStats,
+  QUALITY_MODE_PRESET,
+  resolveEffectiveTileSize,
   Settings,
+  TileAuditMetric,
+  TileSpec,
   validateOutputStats,
 } from '../src/lib/engine';
 
@@ -25,6 +35,35 @@ export class VulkanRuntimeError extends Error {
     super(message);
     this.name = 'VulkanRuntimeError';
   }
+}
+
+export class TileFailureError extends Error {
+  resumeDir: string;
+  failedTileIndex: number;
+  constructor(message: string, resumeDir: string, failedTileIndex: number) {
+    super(message);
+    this.name = 'TileFailureError';
+    this.resumeDir = resumeDir;
+    this.failedTileIndex = failedTileIndex;
+  }
+}
+
+export interface TileManifest {
+  inputPath: string;
+  outputPath: string;
+  engineScale: 2 | 3 | 4;
+  cropSize: number;
+  overlap: number;
+  model: Settings['model'];
+  threads: string;
+  tta: boolean;
+  tileSize: number;
+  tiles: TileSpec[];
+  completedTiles: number[];
+  failedTileIndex: number | null;
+  failedReason: string | null;
+  recentLogs: string[];
+  updatedAt: string;
 }
 
 export interface RunEngineCallbacks {
@@ -55,10 +94,6 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
-/**
- * Streams a BGRA pixel buffer to a standard RGBA PNG file without allocating
- * a second full-resolution image buffer.
- */
 export async function writeBgraBufferAsPng(
   filePath: string,
   width: number,
@@ -91,8 +126,8 @@ export async function writeBgraBufferAsPng(
     const ihdr = Buffer.alloc(13);
     ihdr.writeUInt32BE(width, 0);
     ihdr.writeUInt32BE(height, 4);
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
+    ihdr[8] = 8;
+    ihdr[9] = 6;
     ihdr[10] = 0;
     ihdr[11] = 0;
     ihdr[12] = 0;
@@ -117,14 +152,13 @@ export async function writeBgraBufferAsPng(
 
     const rowBytes = width * 4;
     const scanline = Buffer.alloc(1 + rowBytes);
-    scanline[0] = 0; // filter None
+    scanline[0] = 0;
 
     for (let y = 0; y < height; y++) {
       const srcRow = y * rowBytes;
       for (let x = 0; x < width; x++) {
         const s = srcRow + x * 4;
         const d = 1 + x * 4;
-        // Electron nativeImage.toBitmap() is BGRA on Windows/little-endian
         scanline[d] = bgra[s + 2];
         scanline[d + 1] = bgra[s + 1];
         scanline[d + 2] = bgra[s];
@@ -148,7 +182,6 @@ export async function writeBgraBufferAsPng(
   }
 }
 
-/** High-quality 2x2 box downscale in BGRA space (used for 4x -> 2x without giant Skia bitmaps). */
 export function downscaleHalfBgra(
   src: Buffer,
   srcW: number,
@@ -188,28 +221,72 @@ export function getImagePixelStats(filePath: string): PixelStats | null {
   }
 }
 
-export function validateImageFile(filePath: string, inputStats?: PixelStats | null): void {
-  const stats = getImagePixelStats(filePath);
-  if (!stats) {
+export function validateImageFile(
+  filePath: string,
+  inputStats?: PixelStats | null,
+  expectedSize?: { width: number; height: number },
+): { width: number; height: number; stats: PixelStats } {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing output file: ${path.basename(filePath)}`);
+  }
+  const st = fs.statSync(filePath);
+  if (st.size <= 0) {
+    throw new Error(`Output file is 0 bytes: ${path.basename(filePath)}`);
+  }
+  const img = nativeImage.createFromPath(filePath);
+  if (img.isEmpty()) {
     throw new Error(`Failed to decode output image: ${path.basename(filePath)}`);
   }
+  const size = img.getSize();
+  if (expectedSize && (size.width !== expectedSize.width || size.height !== expectedSize.height)) {
+    throw new Error(
+      `Dimension mismatch for ${path.basename(filePath)}: got ${size.width}×${size.height}, expected ${expectedSize.width}×${expectedSize.height}`,
+    );
+  }
+  const sample = img.resize({ width: 128, height: 128, quality: 'good' });
+  const stats = computePixelStats(sample.toBitmap(), 'bgra');
   const issue = validateOutputStats(stats, inputStats);
   if (issue) {
     throw new Error(issue);
   }
+  return { width: size.width, height: size.height, stats };
 }
 
 export function runEngineOnce(
   exePath: string,
   args: string[],
   cb: RunEngineCallbacks,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+): Promise<{ gpuName: string | null }> {
+  return new Promise<{ gpuName: string | null }>((resolve, reject) => {
     let stderrRem = '';
     let stdoutRem = '';
     let vulkanHit: string | null = null;
+    let gpuName: string | null = null;
     let lastEmit = 0;
     let lastPct = -1;
+
+    const inspectLine = (piece: string) => {
+      if (!gpuName) {
+        const g = parseGpuName(piece);
+        if (g) gpuName = g;
+      }
+      const vk = detectVulkanError(piece);
+      if (vk && !vulkanHit) {
+        vulkanHit = piece.trim() || vk;
+      }
+      const pct = parseProgress(piece);
+      if (pct !== null) {
+        const now = Date.now();
+        if (pct === 100 || Math.floor(pct) !== Math.floor(lastPct) || now - lastEmit >= 100) {
+          lastPct = pct;
+          lastEmit = now;
+          cb.onProgress(pct);
+        }
+      }
+      if (!isProgressOnlyLine(piece)) {
+        cb.onLog(piece.trimEnd());
+      }
+    };
 
     const handleChunk = (raw: string, isStderr: boolean) => {
       const combined = (isStderr ? stderrRem : stdoutRem) + raw;
@@ -217,26 +294,7 @@ export function runEngineOnce(
       const tail = parts.pop() ?? '';
       if (isStderr) stderrRem = tail;
       else stdoutRem = tail;
-
-      for (const piece of parts) {
-        const vk = detectVulkanError(piece);
-        if (vk && !vulkanHit) {
-          vulkanHit = piece.trim() || vk;
-        }
-        const pct = parseProgress(piece);
-        if (pct !== null) {
-          const now = Date.now();
-          if (pct === 100 || Math.floor(pct) !== Math.floor(lastPct) || now - lastEmit >= 100) {
-            lastPct = pct;
-            lastEmit = now;
-            cb.onProgress(pct);
-          }
-        }
-        if (!isProgressOnlyLine(piece)) {
-          cb.onLog(piece.trimEnd());
-        }
-      }
-
+      for (const piece of parts) inspectLine(piece);
       if (tail) {
         const vkTail = detectVulkanError(tail);
         if (vkTail && !vulkanHit) vulkanHit = tail.trim() || vkTail;
@@ -254,18 +312,27 @@ export function runEngineOnce(
 
     const child = execFile(exePath, args, { windowsHide: true }, (err) => {
       cb.onChild(null);
-      if (stderrRem && !isProgressOnlyLine(stderrRem)) cb.onLog(stderrRem.trimEnd());
-      if (stdoutRem && !isProgressOnlyLine(stdoutRem)) cb.onLog(stdoutRem.trimEnd());
+      if (stderrRem && !isProgressOnlyLine(stderrRem)) {
+        if (!gpuName) gpuName = parseGpuName(stderrRem);
+        const vk = detectVulkanError(stderrRem);
+        if (vk && !vulkanHit) vulkanHit = stderrRem.trim() || vk;
+        cb.onLog(stderrRem.trimEnd());
+      }
+      if (stdoutRem && !isProgressOnlyLine(stdoutRem)) {
+        if (!gpuName) gpuName = parseGpuName(stdoutRem);
+        const vk = detectVulkanError(stdoutRem);
+        if (vk && !vulkanHit) vulkanHit = stdoutRem.trim() || vk;
+        cb.onLog(stdoutRem.trimEnd());
+      }
 
       if (cb.isCancelled()) {
         reject(new Error('cancelled'));
       } else if (vulkanHit) {
-        // NEVER treat a run containing vkAllocateMemory / vkQueueSubmit as success
         reject(new VulkanRuntimeError(vulkanHit));
       } else if (err) {
         reject(err);
       } else {
-        resolve();
+        resolve({ gpuName });
       }
     });
 
@@ -279,198 +346,493 @@ export async function runEngineWithRetry(
   inputPath: string,
   outputPath: string,
   settings: Settings,
-  overrides: { scale?: 2 | 3 | 4; format?: Format; tileSize?: number },
+  overrides: { scale?: 2 | 3 | 4; format?: Format; tileSize?: number; threads?: string; tta?: boolean },
   cb: RunEngineCallbacks,
   inputStats?: PixelStats | null,
-): Promise<{ usedTileSize: number; retries: number }> {
+  expectedSize?: { width: number; height: number },
+): Promise<{ usedTileSize: number; retries: number; gpuName: string | null }> {
   let tileSize = overrides.tileSize ?? settings.tileSize;
   let retries = 0;
+  let lastGpu: string | null = null;
+  const runSettings = overrides.tta != null ? { ...settings, tta: overrides.tta } : settings;
 
   while (true) {
     const args = buildArgs(
       { input: inputPath, output: outputPath },
-      settings,
-      { ...overrides, tileSize },
+      runSettings,
+      {
+        scale: overrides.scale,
+        format: overrides.format,
+        tileSize,
+        threads: overrides.threads,
+      },
     );
-    if (retries === 0) {
-      cb.onLog(`$ ${settings.exePath} ${args.join(' ')}`);
-    } else {
-      cb.onLog(`RETRY #${retries} (tile=${tileSize}, threads=${settings.threads}): ${path.basename(inputPath)}`);
-    }
+    // Log the exact command explicitly on initial run and every retry
+    cb.onLog(`${retries > 0 ? `RETRY #${retries} ` : ''}$ ${settings.exePath} ${args.join(' ')}`);
 
     try {
-      await runEngineOnce(settings.exePath, args, cb);
-      if (!fs.existsSync(outputPath)) {
-        throw new Error('Engine finished but output file was not created');
-      }
-      // Validate output isn't silently near-black or near-grey
-      validateImageFile(outputPath, inputStats);
-      return { usedTileSize: tileSize, retries };
+      const { gpuName } = await runEngineOnce(settings.exePath, args, cb);
+      if (gpuName) lastGpu = gpuName;
+      validateImageFile(outputPath, inputStats, expectedSize);
+      return { usedTileSize: tileSize, retries, gpuName: lastGpu };
     } catch (err) {
       if (cb.isCancelled()) throw err;
-      const isVk = err instanceof VulkanRuntimeError || detectVulkanError(String(err)) !== null;
-      if (isVk) {
-        const nextTile = nextFallbackTileSize(tileSize);
-        if (nextTile !== null) {
-          cb.onLog(`VRAM/Vulkan error detected (${err instanceof Error ? err.message : err}) — halving tile size ${tileSize} → ${nextTile}`);
-          fs.rmSync(outputPath, { force: true });
-          tileSize = nextTile;
-          retries++;
-          continue;
-        }
+      const reason = err instanceof Error ? err.message : String(err);
+      const nextTile = nextFallbackTileSize(tileSize);
+      if (nextTile !== null) {
+        cb.onLog(`Tile verification/engine failed (${reason}) — retrying SAME tile with halved tile size ${tileSize} → ${nextTile}`);
+        fs.rmSync(outputPath, { force: true });
+        tileSize = nextTile;
+        retries++;
+        continue;
       }
-      throw err;
+      throw new Error(`${reason} (exhausted tile retries down to ${tileSize})`);
     }
   }
+}
+
+function measureSharpness(img: Electron.NativeImage, maxSide = 256): number {
+  const { width, height } = img.getSize();
+  const s = Math.min(1, maxSide / Math.max(1, width, height));
+  const w = Math.max(3, Math.round(width * s));
+  const h = Math.max(3, Math.round(height * s));
+  const resized = s < 1 ? img.resize({ width: w, height: h, quality: 'good' }) : img;
+  return laplacianVariance(resized.toBitmap(), w, h, 'bgra');
+}
+
+function extractOverlapStrip(
+  buf: Buffer,
+  bufW: number,
+  startX: number,
+  startY: number,
+  stripW: number,
+  stripH: number,
+): Buffer {
+  const out = Buffer.alloc(stripW * stripH * 4);
+  for (let y = 0; y < stripH; y++) {
+    const srcStart = ((startY + y) * bufW + startX) * 4;
+    buf.copy(out, y * stripW * 4, srcStart, srcStart + stripW * 4);
+  }
+  return out;
+}
+
+function saveManifest(dir: string, manifest: TileManifest) {
+  manifest.updatedAt = new Date().toISOString();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+}
+
+function stitchPassTiles(
+  tiles: TileSpec[],
+  tilePaths: string[],
+  outW: number,
+  outH: number,
+  engineScale: number,
+  srcImg: Electron.NativeImage,
+  outBuf: Buffer,
+  blendMode: 'replace' | 'shifted-half',
+): { metrics: TileAuditMetric[] } {
+  const metrics: TileAuditMetric[] = [];
+
+  for (let i = 0; i < tiles.length; i++) {
+    const tile = tiles[i];
+    const tilePath = tilePaths[i];
+    const expectedW = tile.width * engineScale;
+    const expectedH = tile.height * engineScale;
+
+    if (!fs.existsSync(tilePath)) {
+      throw new Error(`Stitch aborted: missing tile #${i} (${tilePath})`);
+    }
+    const outTileImg = nativeImage.createFromPath(tilePath);
+    if (outTileImg.isEmpty()) {
+      throw new Error(`Stitch aborted: corrupt tile #${i}`);
+    }
+    const tSize = outTileImg.getSize();
+    if (tSize.width !== expectedW || tSize.height !== expectedH) {
+      throw new Error(`Stitch aborted: tile #${i} size ${tSize.width}×${tSize.height} != ${expectedW}×${expectedH}`);
+    }
+    const tileBitmap = outTileImg.toBitmap();
+    const ox = tile.x * engineScale;
+    const oy = tile.y * engineScale;
+    const ovLeft = tile.overlapLeft * engineScale;
+    const ovTop = tile.overlapTop * engineScale;
+    const ovRight = tile.overlapRight * engineScale;
+    const ovBottom = tile.overlapBottom * engineScale;
+
+    // Measure overlap disagreement against already-stitched pixels (Pass 1 audit)
+    let maxOverlapDiff = 0;
+    if (blendMode === 'replace') {
+      if (ovLeft > 0) {
+        const prevStrip = extractOverlapStrip(outBuf, outW, ox, oy, ovLeft, expectedH);
+        const curStrip = extractOverlapStrip(tileBitmap, expectedW, 0, 0, ovLeft, expectedH);
+        maxOverlapDiff = Math.max(maxOverlapDiff, meanAbsLumaDiff(prevStrip, curStrip, 'bgra'));
+      }
+      if (ovTop > 0) {
+        const prevStrip = extractOverlapStrip(outBuf, outW, ox, oy, expectedW, ovTop);
+        const curStrip = extractOverlapStrip(tileBitmap, expectedW, 0, 0, expectedW, ovTop);
+        maxOverlapDiff = Math.max(maxOverlapDiff, meanAbsLumaDiff(prevStrip, curStrip, 'bgra'));
+      }
+      const inCrop = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+      metrics.push({
+        index: i,
+        col: tile.col,
+        row: tile.row,
+        inLapVar: measureSharpness(inCrop, 256),
+        outLapVar: measureSharpness(outTileImg, 256),
+        maxOverlapDiff,
+      });
+    }
+
+    for (let ly = 0; ly < expectedH; ly++) {
+      const dstRowBase = ((oy + ly) * outW + ox) * 4;
+      const srcRowBase = ly * expectedW * 4;
+
+      if (blendMode === 'replace') {
+        const wy = ly < ovTop ? featherAlpha(ly, ovTop) : 1;
+        if (wy === 1 && ovLeft === 0) {
+          tileBitmap.copy(outBuf, dstRowBase, srcRowBase, srcRowBase + expectedW * 4);
+          continue;
+        }
+        for (let lx = 0; lx < expectedW; lx++) {
+          const wx = lx < ovLeft ? featherAlpha(lx, ovLeft) : 1;
+          const s = srcRowBase + lx * 4;
+          const d = dstRowBase + lx * 4;
+          if (wx === 1 && wy === 1) {
+            outBuf[d] = tileBitmap[s];
+            outBuf[d + 1] = tileBitmap[s + 1];
+            outBuf[d + 2] = tileBitmap[s + 2];
+            outBuf[d + 3] = tileBitmap[s + 3];
+          } else {
+            const a = wx * wy;
+            const inv = 1 - a;
+            outBuf[d] = Math.round(outBuf[d] * inv + tileBitmap[s] * a);
+            outBuf[d + 1] = Math.round(outBuf[d + 1] * inv + tileBitmap[s + 1] * a);
+            outBuf[d + 2] = Math.round(outBuf[d + 2] * inv + tileBitmap[s + 2] * a);
+            outBuf[d + 3] = Math.round(outBuf[d + 3] * inv + tileBitmap[s + 3] * a);
+          }
+        }
+      } else {
+        // Shifted second pass: blend up to 50% in interior, tapering to 0 at edges so zero new seams appear
+        let wy = 1;
+        if (ovTop > 0 && ly < ovTop) wy = Math.min(wy, featherAlpha(ly, ovTop));
+        if (ovBottom > 0 && ly >= expectedH - ovBottom) wy = Math.min(wy, featherAlpha(expectedH - 1 - ly, ovBottom));
+        for (let lx = 0; lx < expectedW; lx++) {
+          let wx = 1;
+          if (ovLeft > 0 && lx < ovLeft) wx = Math.min(wx, featherAlpha(lx, ovLeft));
+          if (ovRight > 0 && lx >= expectedW - ovRight) wx = Math.min(wx, featherAlpha(expectedW - 1 - lx, ovRight));
+          const a = 0.5 * wx * wy;
+          if (a <= 0) continue;
+          const inv = 1 - a;
+          const s = srcRowBase + lx * 4;
+          const d = dstRowBase + lx * 4;
+          outBuf[d] = Math.round(outBuf[d] * inv + tileBitmap[s] * a);
+          outBuf[d + 1] = Math.round(outBuf[d + 1] * inv + tileBitmap[s + 1] * a);
+          outBuf[d + 2] = Math.round(outBuf[d + 2] * inv + tileBitmap[s + 2] * a);
+          outBuf[d + 3] = Math.round(outBuf[d + 3] * inv + tileBitmap[s + 3] * a);
+        }
+      }
+    }
+  }
+
+  return { metrics };
 }
 
 export interface OverlappedTileResult {
   usedTiling: boolean;
   tileCount: number;
+  shiftedTileCount: number;
   usedTileSize: number;
   retries: number;
   outputWidth: number;
   outputHeight: number;
   finalPngPath: string;
   downscaledFrom?: { width: number; height: number };
+  gpuName: string | null;
+  flaggedTiles: number[];
+  rerunTiles: number[];
+  remainingFlags: number[];
+  auditMetrics: TileAuditMetric[];
 }
 
-/**
- * Splits a large image into overlapping macro-tiles (64-128px overlap), upscales
- * each tile separately with retry-on-VRAM-error, validates every tile against
- * black/grey failure, and cosine-feather-blends overlap seams into one PNG.
- */
 export async function upscaleWithOverlappedTiles(
   inputPath: string,
   outputPngPath: string,
   settings: Settings,
   engineScale: 2 | 3 | 4,
   cb: RunEngineCallbacks,
+  options?: { resumeDir?: string; knownGpuName?: string | null },
 ): Promise<OverlappedTileResult> {
   const srcImg = nativeImage.createFromPath(inputPath);
   if (srcImg.isEmpty()) {
     throw new Error(`Unable to decode input image for overlapped tiling: ${inputPath}`);
   }
   const { width: inW, height: inH } = srcImg.getSize();
-  const overlap = clampOverlap(settings.tileOverlap);
-  // Macro-tile crop size keeps call count reasonable (e.g. 1752x2336 -> ~20 tiles) while eliminating seam drift
-  const cropSize = 576;
-  const tiles = computeTileGrid(inW, inH, cropSize, overlap);
+  const effectiveOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : clampOverlap(settings.tileOverlap);
+  const cropSize = QUALITY_MODE_PRESET.cropSize; // 576px
+  const effectiveThreads = settings.qualityMode ? QUALITY_MODE_PRESET.threads : normalizeThreads(settings.threads);
+  const effectiveTta = settings.qualityMode ? QUALITY_MODE_PRESET.tta : settings.tta;
+  let activeTileSize = resolveEffectiveTileSize(settings, options?.knownGpuName);
+
+  const tiles = computeTileGrid(inW, inH, cropSize, effectiveOverlap);
   const inputStats = getImagePixelStats(inputPath);
+  const runSettings: Settings = {
+    ...settings,
+    threads: effectiveThreads,
+    tta: effectiveTta,
+    tileOverlap: effectiveOverlap,
+  };
 
   if (tiles.length <= 1) {
     const res = await runEngineWithRetry(
       inputPath,
       outputPngPath,
-      settings,
-      { scale: engineScale, format: 'png' },
+      runSettings,
+      { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
       cb,
       inputStats,
+      { width: inW * engineScale, height: inH * engineScale },
     );
     const outImg = nativeImage.createFromPath(outputPngPath);
     const outSize = outImg.getSize();
     return {
       usedTiling: false,
       tileCount: 1,
+      shiftedTileCount: 0,
       usedTileSize: res.usedTileSize,
       retries: res.retries,
       outputWidth: outSize.width,
       outputHeight: outSize.height,
       finalPngPath: outputPngPath,
+      gpuName: res.gpuName,
+      flaggedTiles: [],
+      rerunTiles: [],
+      remainingFlags: [],
+      auditMetrics: [],
     };
   }
 
   const outW = inW * engineScale;
   const outH = inH * engineScale;
-  cb.onLog(`Overlapped tiling: ${inW}×${inH} → ${tiles.length} tiles (crop=${cropSize}, overlap=${overlap}px, scale=${engineScale}x, threads=${settings.threads}${settings.tta ? ', TTA' : ''})`);
+  const resuming = Boolean(options?.resumeDir && fs.existsSync(options.resumeDir));
+  const tmpDir = resuming
+    ? options!.resumeDir!
+    : fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-tiles-'));
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-tiles-'));
-  const stitchedBgra = Buffer.alloc(outW * outH * 4);
-  let activeTileSize = settings.tileSize;
+  const recentLogs: string[] = [];
+  const log = (line: string) => {
+    recentLogs.push(line);
+    if (recentLogs.length > 40) recentLogs.shift();
+    cb.onLog(line);
+  };
+
+  const manifest: TileManifest = {
+    inputPath,
+    outputPath: outputPngPath,
+    engineScale,
+    cropSize,
+    overlap: effectiveOverlap,
+    model: settings.model,
+    threads: effectiveThreads,
+    tta: effectiveTta,
+    tileSize: activeTileSize,
+    tiles,
+    completedTiles: [],
+    failedTileIndex: null,
+    failedReason: null,
+    recentLogs: [],
+    updatedAt: new Date().toISOString(),
+  };
+
   let totalRetries = 0;
+  let detectedGpu: string | null = options?.knownGpuName ?? null;
+  let succeeded = false;
+  const flaggedTiles: number[] = [];
+  const rerunTiles: number[] = [];
+  const shiftedTiles = settings.shiftedPass ? computeShiftedTileGrid(inW, inH, cropSize, effectiveOverlap) : [];
+  const totalWorkUnits = tiles.length + shiftedTiles.length;
+
+  log(
+    `${resuming ? 'Resuming' : 'Overlapped tiling'}: ${inW}×${inH} → ${tiles.length} tiles` +
+      `${shiftedTiles.length ? ` + ${shiftedTiles.length} shifted pass` : ''} ` +
+      `(crop=${cropSize}, overlap=${effectiveOverlap}px, tile=${activeTileSize}, threads=${effectiveThreads}` +
+      `${effectiveTta ? ', TTA' : ''}${settings.qualityMode ? ', Quality Mode' : ''})`,
+  );
+
+  const tilePaths: string[] = tiles.map((_t, idx) => path.join(tmpDir, `out-${idx}.png`));
 
   try {
+    // Pass 1: run & strictly verify every tile before advancing
     for (let i = 0; i < tiles.length; i++) {
       if (cb.isCancelled()) throw new Error('cancelled');
       const tile = tiles[i];
       const tileIn = path.join(tmpDir, `in-${i}.png`);
-      const tileOut = path.join(tmpDir, `out-${i}.png`);
-
+      const tileOut = tilePaths[i];
+      const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
       const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
-      fs.writeFileSync(tileIn, cropped.toPNG());
       const tileInStats = computePixelStats(cropped.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
 
-      const res = await runEngineWithRetry(
-        tileIn,
-        tileOut,
-        settings,
-        { scale: engineScale, format: 'png', tileSize: activeTileSize },
-        {
-          ...cb,
-          onLog: (line) => {
-            // Avoid spamming repetitive GPU info on every tile after tile 0
-            if (i === 0 || !/^\[0\s/.test(line)) cb.onLog(line);
-          },
-          onProgress: (pct) => {
-            const overall = ((i + pct / 100) / tiles.length) * 96;
-            cb.onProgress(Math.min(96, overall));
-          },
-        },
-        tileInStats,
-      );
-      activeTileSize = res.usedTileSize;
-      totalRetries += res.retries;
-
-      const outTileImg = nativeImage.createFromPath(tileOut);
-      if (outTileImg.isEmpty()) {
-        throw new Error(`Decoded tile ${i + 1}/${tiles.length} is empty`);
-      }
-      const { width: tw, height: th } = outTileImg.getSize();
-      const expectedW = tile.width * engineScale;
-      const expectedH = tile.height * engineScale;
-      const tileBitmap =
-        tw === expectedW && th === expectedH
-          ? outTileImg.toBitmap()
-          : outTileImg.resize({ width: expectedW, height: expectedH, quality: 'best' }).toBitmap();
-
-      const ox = tile.x * engineScale;
-      const oy = tile.y * engineScale;
-      const ovLeft = tile.overlapLeft * engineScale;
-      const ovTop = tile.overlapTop * engineScale;
-
-      for (let ly = 0; ly < expectedH; ly++) {
-        const wy = ly < ovTop ? featherAlpha(ly, ovTop) : 1;
-        const dstRowBase = ((oy + ly) * outW + ox) * 4;
-        const srcRowBase = ly * expectedW * 4;
-
-        if (wy === 1 && ovLeft === 0) {
-          tileBitmap.copy(stitchedBgra, dstRowBase, srcRowBase, srcRowBase + expectedW * 4);
+      // Reuse already-verified tiles when resuming
+      if (resuming && fs.existsSync(tileOut)) {
+        try {
+          validateImageFile(tileOut, tileInStats, expected);
+          manifest.completedTiles.push(i);
+          log(`RESUMED verified tile #${i + 1}/${tiles.length} (${expected.width}×${expected.height})`);
+          cb.onProgress(Math.min(92, ((i + 1) / totalWorkUnits) * 92));
           continue;
-        }
-
-        for (let lx = 0; lx < expectedW; lx++) {
-          const wx = lx < ovLeft ? featherAlpha(lx, ovLeft) : 1;
-          const s = srcRowBase + lx * 4;
-          const d = dstRowBase + lx * 4;
-          if (wx === 1 && wy === 1) {
-            stitchedBgra[d] = tileBitmap[s];
-            stitchedBgra[d + 1] = tileBitmap[s + 1];
-            stitchedBgra[d + 2] = tileBitmap[s + 2];
-            stitchedBgra[d + 3] = tileBitmap[s + 3];
-          } else {
-            const a = wx * wy;
-            const inv = 1 - a;
-            stitchedBgra[d] = Math.round(stitchedBgra[d] * inv + tileBitmap[s] * a);
-            stitchedBgra[d + 1] = Math.round(stitchedBgra[d + 1] * inv + tileBitmap[s + 1] * a);
-            stitchedBgra[d + 2] = Math.round(stitchedBgra[d + 2] * inv + tileBitmap[s + 2] * a);
-            stitchedBgra[d + 3] = Math.round(stitchedBgra[d + 3] * inv + tileBitmap[s + 3] * a);
-          }
+        } catch (err) {
+          log(`Cached tile #${i + 1} failed verification (${err instanceof Error ? err.message : err}) — re-running`);
+          fs.rmSync(tileOut, { force: true });
         }
       }
 
-      fs.rmSync(tileIn, { force: true });
-      fs.rmSync(tileOut, { force: true });
-      cb.onProgress(Math.round(((i + 1) / tiles.length) * 96));
+      fs.writeFileSync(tileIn, cropped.toPNG());
+      try {
+        const res = await runEngineWithRetry(
+          tileIn,
+          tileOut,
+          runSettings,
+          { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
+          {
+            ...cb,
+            onLog: (line) => {
+              if (i === 0 || !/^\[0\s/.test(line)) log(line);
+              else if (!detectedGpu) detectedGpu = parseGpuName(line);
+            },
+            onProgress: (pct) => {
+              const overall = ((i + pct / 100) / totalWorkUnits) * 92;
+              cb.onProgress(Math.min(92, overall));
+            },
+          },
+          tileInStats,
+          expected,
+        );
+        activeTileSize = res.usedTileSize;
+        totalRetries += res.retries;
+        if (res.gpuName) detectedGpu = res.gpuName;
+        manifest.tileSize = activeTileSize;
+        manifest.completedTiles.push(i);
+        manifest.failedTileIndex = null;
+        manifest.failedReason = null;
+        manifest.recentLogs = recentLogs.slice();
+        saveManifest(tmpDir, manifest);
+      } catch (err) {
+        if (cb.isCancelled()) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        manifest.failedTileIndex = i;
+        manifest.failedReason = msg;
+        manifest.recentLogs = recentLogs.slice();
+        saveManifest(tmpDir, manifest);
+        log(`ABORT STITCH: tile #${i + 1}/${tiles.length} failed (${msg}). Preserved temp dir: ${tmpDir}`);
+        throw new TileFailureError(`Tile ${i + 1}/${tiles.length} failed: ${msg}`, tmpDir, i);
+      } finally {
+        fs.rmSync(tileIn, { force: true });
+      }
+      cb.onProgress(Math.min(92, ((i + 1) / totalWorkUnits) * 92));
+    }
+
+    // Stitch Pass 1 & run post-stitch sharpness (Laplacian variance) + overlap disagreement audit
+    let stitchedBgra = Buffer.alloc(outW * outH * 4);
+    let audit = stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
+    let flags = auditTileSharpness(audit.metrics);
+
+    if (flags.length > 0) {
+      log(`Sharpness/overlap audit flagged ${flags.length} tile(s): ${flags.map((f) => `#${f.index + 1} (${f.reasons.join(', ')})`).join('; ')}`);
+      for (const flag of flags) {
+        if (cb.isCancelled()) throw new Error('cancelled');
+        flaggedTiles.push(flag.index);
+        const tile = tiles[flag.index];
+        // Rerun with shifted +32px padded context crop and TTA (-x) enabled
+        const pad = 32;
+        const px = Math.max(0, tile.x - pad);
+        const py = Math.max(0, tile.y - pad);
+        const pw = Math.min(inW - px, tile.x + tile.width + pad - px);
+        const ph = Math.min(inH - py, tile.y + tile.height + pad - py);
+        const rerunIn = path.join(tmpDir, `rerun-in-${flag.index}.png`);
+        const rerunOut = path.join(tmpDir, `rerun-out-${flag.index}.png`);
+        const paddedCrop = srcImg.crop({ x: px, y: py, width: pw, height: ph });
+        fs.writeFileSync(rerunIn, paddedCrop.toPNG());
+        const rerunInStats = computePixelStats(paddedCrop.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
+        try {
+          log(`Re-running flagged tile #${flag.index + 1} with shifted padded crop (${pw}×${ph}) and TTA (-x)…`);
+          const res = await runEngineWithRetry(
+            rerunIn,
+            rerunOut,
+            runSettings,
+            { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: true },
+            { ...cb, onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); } },
+            rerunInStats,
+            { width: pw * engineScale, height: ph * engineScale },
+          );
+          totalRetries += res.retries;
+          const croppedBack = nativeImage
+            .createFromPath(rerunOut)
+            .crop({
+              x: (tile.x - px) * engineScale,
+              y: (tile.y - py) * engineScale,
+              width: tile.width * engineScale,
+              height: tile.height * engineScale,
+            });
+          fs.writeFileSync(tilePaths[flag.index], croppedBack.toPNG());
+          validateImageFile(tilePaths[flag.index], undefined, {
+            width: tile.width * engineScale,
+            height: tile.height * engineScale,
+          });
+          rerunTiles.push(flag.index);
+        } catch (err) {
+          log(`Rerun for flagged tile #${flag.index + 1} failed (${err instanceof Error ? err.message : err})`);
+        } finally {
+          fs.rmSync(rerunIn, { force: true });
+          fs.rmSync(rerunOut, { force: true });
+        }
+      }
+
+      if (rerunTiles.length > 0) {
+        log(`Restitching after re-running ${rerunTiles.length} flagged tile(s) and rechecking sharpness…`);
+        stitchedBgra = Buffer.alloc(outW * outH * 4);
+        audit = stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
+        flags = auditTileSharpness(audit.metrics);
+        log(`Recheck complete: ${flags.length === 0 ? 'all tiles clean' : `${flags.length} tile(s) still flagged (${flags.map((f) => `#${f.index + 1}`).join(', ')})`}`);
+      }
+    }
+
+    // Optional second shifted-grid pass blended 50/50 over interiors
+    if (shiftedTiles.length > 0) {
+      log(`Running shifted Pass 2 (${shiftedTiles.length} tiles) for seam-free blending…`);
+      const shiftedPaths: string[] = [];
+      for (let i = 0; i < shiftedTiles.length; i++) {
+        if (cb.isCancelled()) throw new Error('cancelled');
+        const tile = shiftedTiles[i];
+        const tileIn = path.join(tmpDir, `s-in-${i}.png`);
+        const tileOut = path.join(tmpDir, `s-out-${i}.png`);
+        shiftedPaths.push(tileOut);
+        const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
+        const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+        const tileInStats = computePixelStats(cropped.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
+        fs.writeFileSync(tileIn, cropped.toPNG());
+        try {
+          const res = await runEngineWithRetry(
+            tileIn,
+            tileOut,
+            runSettings,
+            { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
+            {
+              ...cb,
+              onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); },
+              onProgress: (pct) => {
+                const overall = ((tiles.length + i + pct / 100) / totalWorkUnits) * 92;
+                cb.onProgress(Math.min(92, overall));
+              },
+            },
+            tileInStats,
+            expected,
+          );
+          activeTileSize = res.usedTileSize;
+          totalRetries += res.retries;
+        } finally {
+          fs.rmSync(tileIn, { force: true });
+        }
+      }
+      stitchPassTiles(shiftedTiles, shiftedPaths, outW, outH, engineScale, srcImg, stitchedBgra, 'shifted-half');
     }
 
     // Final sanity check on the stitched buffer
@@ -481,35 +843,52 @@ export async function upscaleWithOverlappedTiles(
     }
 
     if (settings.postDownscale && engineScale === 4) {
-      cb.onLog(`Stitch complete (${outW}×${outH}); downscaling 4x → 2x…`);
+      log(`Stitch complete (${outW}×${outH}); downscaling 4x → 2x…`);
       const half = downscaleHalfBgra(stitchedBgra, outW, outH);
       await writeBgraBufferAsPng(outputPngPath, half.width, half.height, half.buffer);
       cb.onProgress(100);
+      succeeded = true;
       return {
         usedTiling: true,
         tileCount: tiles.length,
+        shiftedTileCount: shiftedTiles.length,
         usedTileSize: activeTileSize,
         retries: totalRetries,
         outputWidth: half.width,
         outputHeight: half.height,
         finalPngPath: outputPngPath,
         downscaledFrom: { width: outW, height: outH },
+        gpuName: detectedGpu,
+        flaggedTiles,
+        rerunTiles,
+        remainingFlags: flags.map((f) => f.index),
+        auditMetrics: audit.metrics,
       };
     }
 
-    cb.onLog(`Stitch complete (${outW}×${outH}); writing PNG…`);
+    log(`Stitch complete (${outW}×${outH}); writing PNG…`);
     await writeBgraBufferAsPng(outputPngPath, outW, outH, stitchedBgra);
     cb.onProgress(100);
+    succeeded = true;
     return {
       usedTiling: true,
       tileCount: tiles.length,
+      shiftedTileCount: shiftedTiles.length,
       usedTileSize: activeTileSize,
       retries: totalRetries,
       outputWidth: outW,
       outputHeight: outH,
       finalPngPath: outputPngPath,
+      gpuName: detectedGpu,
+      flaggedTiles,
+      rerunTiles,
+      remainingFlags: flags.map((f) => f.index),
+      auditMetrics: audit.metrics,
     };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // Only clean up temp tile folder when run succeeded (preserve on failure for Resume!)
+    if (succeeded) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 }

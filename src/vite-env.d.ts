@@ -23,6 +23,11 @@ export interface JobStatusEvent {
   etaSeconds?: number;
   elapsedMs?: number;
   outputStat?: ImageStat;
+  resumeDir?: string;
+  failedTileIndex?: number;
+  flaggedTiles?: number[];
+  rerunTiles?: number[];
+  usedTileSize?: number;
 }
 
 export interface XscalarBridge {
@@ -42,9 +47,11 @@ export interface XscalarBridge {
   expand(paths: string[]): Promise<string[]>;
   stat(p: string): Promise<ImageStat>;
   fileExists(p: string): Promise<boolean>;
+  mediaUrl?(p: string): Promise<string | null>;
   dataUrl(p: string): Promise<string | null>;
   pasteImage(): Promise<string | null>;
   runQueue(jobs: Job[], settings: Settings): Promise<boolean>;
+  resumeJob?(job: Job, settings: Settings): Promise<boolean>;
   cancelQueue(): Promise<boolean>;
   cancelJob(jobId: string): Promise<boolean>;
   openOutput(p: string): Promise<boolean>;
@@ -52,6 +59,7 @@ export interface XscalarBridge {
   pathForFile(f: File): string;
   onLog(cb: (line: string) => void): () => void;
   onJobStatus(cb: (s: JobStatusEvent) => void): () => void;
+  onSettingsUpdated?(cb: (s: Settings) => void): () => void;
   onQueueDone(cb: () => void): () => void;
   onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
 }

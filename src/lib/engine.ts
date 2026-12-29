@@ -15,6 +15,14 @@ export const TILE_PRESETS = [0, 64, 100, 128, 200, 256, 512] as const;
 export const OVERLAP_PRESETS = [64, 96, 128] as const;
 export const THREAD_PRESETS = ['1:1:1', '1:2:2', '2:2:2', '4:4:4'] as const;
 
+export const QUALITY_MODE_PRESET = {
+  cropSize: 576,
+  tileOverlap: 128,
+  tileSize: 128,
+  threads: '1:1:1',
+  tta: true,
+} as const;
+
 export interface Settings {
   exePath: string;
   model: Model;
@@ -31,6 +39,9 @@ export interface Settings {
   threads: string;
   overlappedTiling: boolean;
   tileOverlap: number;
+  qualityMode: boolean;
+  shiftedPass: boolean;
+  lastTileByGpuModel: Record<string, number>;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -49,7 +60,32 @@ export const DEFAULT_SETTINGS: Settings = {
   threads: '1:1:1',
   overlappedTiling: true,
   tileOverlap: 96,
+  qualityMode: false,
+  shiftedPass: false,
+  lastTileByGpuModel: {},
 };
+
+export function parseGpuName(line: string): string | null {
+  const m = line.match(/^\[\d+\s+([^\]]+)\]/);
+  return m ? m[1].trim() : null;
+}
+
+export function gpuModelKey(gpuName: string, model: string): string {
+  return `${gpuName.trim().toLowerCase()}::${model.trim().toLowerCase()}`;
+}
+
+export function resolveEffectiveTileSize(
+  settings: Pick<Settings, 'tileSize' | 'model' | 'lastTileByGpuModel' | 'qualityMode'>,
+  gpuName?: string | null,
+): number {
+  const base = settings.qualityMode ? QUALITY_MODE_PRESET.tileSize : settings.tileSize;
+  if (!gpuName) return base;
+  const key = gpuModelKey(gpuName, settings.model);
+  const persisted = settings.lastTileByGpuModel?.[key];
+  if (!persisted || !Number.isFinite(persisted) || persisted <= 0) return base;
+  if (base === 0) return persisted;
+  return Math.min(base, persisted);
+}
 
 export function normalizeThreads(threads?: string): string {
   const trimmed = (threads || '').trim();
@@ -146,6 +182,178 @@ export function computeTileGrid(
   }
 
   return tiles;
+}
+
+export function computeShiftedTileGrid(
+  imgWidth: number,
+  imgHeight: number,
+  cropSize: number,
+  overlap: number,
+): TileSpec[] {
+  const safeW = Math.max(1, Math.round(imgWidth));
+  const safeH = Math.max(1, Math.round(imgHeight));
+  const safeOverlap = clampOverlap(overlap);
+  const safeCrop = Math.max(safeOverlap + 64, Math.round(cropSize));
+  if (safeW <= safeCrop && safeH <= safeCrop) {
+    return computeTileGrid(safeW, safeH, safeCrop, safeOverlap);
+  }
+
+  const stride = safeCrop - safeOverlap;
+  const buildShiftedStarts = (total: number): number[] => {
+    if (total <= safeCrop) return [0];
+    const starts = [0];
+    let pos = Math.max(64, Math.floor(stride / 2));
+    while (pos + safeCrop < total) {
+      if (pos - starts[starts.length - 1] >= 64) starts.push(pos);
+      pos += stride;
+    }
+    const last = Math.max(0, total - safeCrop);
+    if (starts[starts.length - 1] !== last) starts.push(last);
+    return starts;
+  };
+
+  const xs = buildShiftedStarts(safeW);
+  const ys = buildShiftedStarts(safeH);
+  const tiles: TileSpec[] = [];
+  for (let row = 0; row < ys.length; row++) {
+    const y = ys[row];
+    const h = Math.min(safeCrop, safeH - y);
+    const prevBottom = row > 0 ? ys[row - 1] + Math.min(safeCrop, safeH - ys[row - 1]) : 0;
+    const nextTop = row < ys.length - 1 ? ys[row + 1] : y + h;
+    for (let col = 0; col < xs.length; col++) {
+      const x = xs[col];
+      const w = Math.min(safeCrop, safeW - x);
+      const prevRight = col > 0 ? xs[col - 1] + Math.min(safeCrop, safeW - xs[col - 1]) : 0;
+      const nextLeft = col < xs.length - 1 ? xs[col + 1] : x + w;
+      tiles.push({
+        col,
+        row,
+        x,
+        y,
+        width: w,
+        height: h,
+        overlapLeft: col > 0 ? Math.max(0, prevRight - x) : 0,
+        overlapTop: row > 0 ? Math.max(0, prevBottom - y) : 0,
+        overlapRight: col < xs.length - 1 ? Math.max(0, x + w - nextLeft) : 0,
+        overlapBottom: row < ys.length - 1 ? Math.max(0, y + h - nextTop) : 0,
+      });
+    }
+  }
+  return tiles;
+}
+
+export function laplacianVariance(
+  pixels: Uint8Array | Buffer,
+  width: number,
+  height: number,
+  format: 'rgba' | 'bgra' = 'rgba',
+): number {
+  if (width < 3 || height < 3) return 0;
+  const step = Math.max(1, Math.floor(Math.sqrt((width * height) / 16384)));
+  const lumaAt = (x: number, y: number) => {
+    const o = (y * width + x) * 4;
+    const r = format === 'bgra' ? pixels[o + 2] : pixels[o];
+    const g = pixels[o + 1];
+    const b = format === 'bgra' ? pixels[o] : pixels[o + 2];
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  };
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < height - 1; y += step) {
+    for (let x = 1; x < width - 1; x += step) {
+      const lap = 4 * lumaAt(x, y) - lumaAt(x - 1, y) - lumaAt(x + 1, y) - lumaAt(x, y - 1) - lumaAt(x, y + 1);
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count <= 0) return 0;
+  const mean = sum / count;
+  return Math.max(0, sumSq / count - mean * mean);
+}
+
+export function meanAbsLumaDiff(a: Uint8Array | Buffer, b: Uint8Array | Buffer, format: 'rgba' | 'bgra' = 'rgba'): number {
+  const len = Math.min(Math.floor(a.length / 4), Math.floor(b.length / 4));
+  if (len <= 0) return 0;
+  const step = Math.max(1, Math.floor(len / 8192));
+  let diffSum = 0;
+  let samples = 0;
+  for (let i = 0; i < len; i += step) {
+    const o = i * 4;
+    const la =
+      format === 'bgra'
+        ? 0.299 * a[o + 2] + 0.587 * a[o + 1] + 0.114 * a[o]
+        : 0.299 * a[o] + 0.587 * a[o + 1] + 0.114 * a[o + 2];
+    const lb =
+      format === 'bgra'
+        ? 0.299 * b[o + 2] + 0.587 * b[o + 1] + 0.114 * b[o]
+        : 0.299 * b[o] + 0.587 * b[o + 1] + 0.114 * b[o + 2];
+    diffSum += Math.abs(la - lb);
+    samples++;
+  }
+  return diffSum / Math.max(1, samples);
+}
+
+function median(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export interface TileAuditMetric {
+  index: number;
+  col: number;
+  row: number;
+  inLapVar: number;
+  outLapVar: number;
+  maxOverlapDiff: number;
+}
+
+export interface TileAuditFlag {
+  index: number;
+  reasons: string[];
+}
+
+export function auditTileSharpness(metrics: TileAuditMetric[]): TileAuditFlag[] {
+  if (metrics.length < 2) return [];
+  const gains = metrics
+    .filter((m) => m.inLapVar >= 4)
+    .map((m) => m.outLapVar / Math.max(1, m.inLapVar));
+  const medianGain = median(gains);
+  const flags: TileAuditFlag[] = [];
+
+  for (const m of metrics) {
+    const reasons: string[] = [];
+    const neighbors = metrics.filter(
+      (n) =>
+        n.index !== m.index &&
+        Math.abs(n.col - m.col) + Math.abs(n.row - m.row) === 1 &&
+        n.inLapVar >= 4,
+    );
+    const tileGain = m.inLapVar >= 4 ? m.outLapVar / Math.max(1, m.inLapVar) : null;
+    if (m.inLapVar >= 12 && neighbors.length > 0 && tileGain !== null) {
+      const nMed = median(neighbors.map((n) => n.outLapVar));
+      // Require a genuine gain shortfall too so smooth backdrop/skin next to sharp eyes isn't falsely flagged
+      const gainShortfall = medianGain < 0.4 || tileGain < medianGain * 0.75;
+      if (nMed >= 12 && m.outLapVar < nMed * 0.45 && gainShortfall) {
+        reasons.push(`sharpness drop (${m.outLapVar.toFixed(1)} vs neighbors ${nMed.toFixed(1)})`);
+      }
+    }
+    if (m.inLapVar >= 4 && medianGain >= 0.4 && tileGain !== null) {
+      if (tileGain < medianGain * 0.42) {
+        reasons.push(`gain drop (${tileGain.toFixed(2)} vs median ${medianGain.toFixed(2)})`);
+      }
+    }
+    if (m.maxOverlapDiff > 14) {
+      reasons.push(`overlap disagreement (${m.maxOverlapDiff.toFixed(1)})`);
+    }
+    if (reasons.length > 0) {
+      flags.push({ index: m.index, reasons });
+    }
+  }
+  return flags;
 }
 
 /** Cosine-eased feather weight in [0, 1] across an overlap strip. */
@@ -263,6 +471,11 @@ export interface Job {
   elapsedMs?: number;
   inStat?: ImageStat;
   outStat?: ImageStat;
+  resumeDir?: string;
+  failedTileIndex?: number;
+  flaggedTiles?: number[];
+  rerunTiles?: number[];
+  usedTileSize?: number;
 }
 
 export interface HistoryItemSnapshot {

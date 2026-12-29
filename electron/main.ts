@@ -1,29 +1,42 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, protocol, shell } from 'electron';
 import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import {
   clampJpgQuality,
   clampOverlap,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
   estimateEtaSeconds,
+  gpuModelKey,
   HistoryEntry,
   isImagePath,
   Job,
   needsPostProcess,
   normalizeRestoredJobs,
   normalizeThreads,
+  resolveEffectiveTileSize,
   Settings,
 } from '../src/lib/engine';
 import { detectEngine, downloadEngine } from './engine-manager';
 import {
   getImagePixelStats,
   runEngineWithRetry,
+  TileFailureError,
   upscaleWithOverlappedTiles,
   validateImageFile,
 } from './tiler';
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'xscalar-img',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
+  },
+]);
+
+let lastDetectedGpu: string | null = null;
 
 let win: BrowserWindow | null = null;
 let current: ChildProcess | null = null;
@@ -217,15 +230,27 @@ async function postProcessOutput(
   }
 }
 
-async function runQueue(jobs: Job[], settings: Settings) {
+function persistLastTileForGpuModel(gpuName: string | null, model: Settings['model'], tileSize: number) {
+  if (!gpuName || !tileSize || tileSize <= 0) return;
+  const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+  const key = gpuModelKey(gpuName, model);
+  const map = { ...(s.lastTileByGpuModel || {}), [key]: tileSize };
+  const next: Settings = { ...s, lastTileByGpuModel: map };
+  writeJson(settingsFile(), next);
+  send('settings-updated', next);
+}
+
+async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
   cancelledAll = false;
   cancelledJobIds.clear();
+  const diskSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
   const safeSettings: Settings = {
     ...DEFAULT_SETTINGS,
     ...settings,
     threads: normalizeThreads(settings.threads),
     tileOverlap: clampOverlap(settings.tileOverlap),
     jpgQuality: clampJpgQuality(settings.jpgQuality),
+    lastTileByGpuModel: diskSettings.lastTileByGpuModel || settings.lastTileByGpuModel || {},
   };
   const engineScale: 2 | 3 | 4 = safeSettings.postDownscale ? 4 : safeSettings.scale;
   const usePost = needsPostProcess(safeSettings);
@@ -236,7 +261,8 @@ async function runQueue(jobs: Job[], settings: Settings) {
       continue;
     }
 
-    if (safeSettings.skipExisting && fs.existsSync(job.output)) {
+    const resumeDir = options?.resumeMap?.[job.id] ?? job.resumeDir;
+    if (!resumeDir && safeSettings.skipExisting && fs.existsSync(job.output)) {
       const outputStat = statImage(job.output);
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
       send('log', `SKIP (exists): ${job.output}`);
@@ -245,12 +271,12 @@ async function runQueue(jobs: Job[], settings: Settings) {
 
     currentJobId = job.id;
     const startedAt = Date.now();
-    const useTemp = usePost || safeSettings.overlappedTiling;
+    const useTemp = usePost || safeSettings.overlappedTiling || safeSettings.qualityMode;
     const tempEngineOutput = useTemp
       ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
       : job.output;
 
-    send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined });
+    send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined, error: undefined });
 
     const isCancelled = () => cancelledAll || cancelledJobIds.has(job.id);
     const callbacks = {
@@ -269,34 +295,56 @@ async function runQueue(jobs: Job[], settings: Settings) {
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
       let alreadyDownscaled = false;
+      let usedTileSize = resolveEffectiveTileSize(safeSettings, lastDetectedGpu);
+      let flaggedTiles: number[] = [];
+      let rerunTiles: number[] = [];
+      let runGpu: string | null = lastDetectedGpu;
 
-      if (safeSettings.overlappedTiling && !nativeImage.createFromPath(job.input).isEmpty()) {
+      if ((safeSettings.overlappedTiling || safeSettings.qualityMode) && !nativeImage.createFromPath(job.input).isEmpty()) {
         const result = await upscaleWithOverlappedTiles(
           job.input,
           tempEngineOutput,
           safeSettings,
           engineScale,
           callbacks,
+          { resumeDir, knownGpuName: lastDetectedGpu },
         );
         alreadyDownscaled = Boolean(result.downscaledFrom);
+        usedTileSize = result.usedTileSize;
+        flaggedTiles = result.flaggedTiles;
+        rerunTiles = result.rerunTiles;
+        if (result.gpuName) {
+          lastDetectedGpu = result.gpuName;
+          runGpu = result.gpuName;
+        }
         if (result.usedTiling) {
           send(
             'log',
-            `Tiled run OK: ${result.tileCount} tiles, final tile=${result.usedTileSize}, retries=${result.retries}`,
+            `Tiled run OK: ${result.tileCount} tiles${result.shiftedTileCount ? ` + ${result.shiftedTileCount} shifted` : ''}, ` +
+              `tile=${result.usedTileSize}, retries=${result.retries}` +
+              `${result.flaggedTiles.length ? `, flagged=[${result.flaggedTiles.map((x) => x + 1).join(',')}] rerun=[${result.rerunTiles.map((x) => x + 1).join(',')}]` : ''}`,
           );
         }
       } else {
         const inputStats = getImagePixelStats(job.input);
+        const srcSize = nativeImage.createFromPath(job.input).getSize();
+        const expected = srcSize.width > 0 ? { width: srcSize.width * engineScale, height: srcSize.height * engineScale } : undefined;
         const res = await runEngineWithRetry(
           job.input,
           tempEngineOutput,
           safeSettings,
-          { scale: engineScale, format: useTemp ? 'png' : safeSettings.format },
+          { scale: engineScale, format: useTemp ? 'png' : safeSettings.format, tileSize: usedTileSize },
           callbacks,
           inputStats,
+          expected,
         );
+        usedTileSize = res.usedTileSize;
+        if (res.gpuName) {
+          lastDetectedGpu = res.gpuName;
+          runGpu = res.gpuName;
+        }
         if (res.retries > 0) {
-          send('log', `Succeeded after ${res.retries} VRAM retry(s) at tile=${res.usedTileSize}`);
+          send('log', `Succeeded after ${res.retries} retry(s) at tile=${res.usedTileSize}`);
         }
       }
 
@@ -322,6 +370,9 @@ async function runQueue(jobs: Job[], settings: Settings) {
       const finalInputStats = getImagePixelStats(job.input);
       validateImageFile(job.output, finalInputStats);
 
+      // Persist last successful tile size per GPU/model so future runs start there
+      persistLastTileForGpuModel(runGpu, safeSettings.model, usedTileSize);
+
       const elapsedMs = Date.now() - startedAt;
       send('job-status', {
         id: job.id,
@@ -330,10 +381,16 @@ async function runQueue(jobs: Job[], settings: Settings) {
         etaSeconds: undefined,
         elapsedMs,
         outputStat: statImage(job.output),
+        resumeDir: undefined,
+        failedTileIndex: undefined,
+        flaggedTiles,
+        rerunTiles,
+        usedTileSize,
       });
     } catch (e) {
       const wasCancelled = isCancelled();
       const msg = e instanceof Error ? e.message : String(e);
+      const tileErr = e instanceof TileFailureError ? e : null;
       send('job-status', {
         id: job.id,
         status: wasCancelled ? 'cancelled' : 'error',
@@ -341,6 +398,8 @@ async function runQueue(jobs: Job[], settings: Settings) {
         etaSeconds: undefined,
         elapsedMs: Date.now() - startedAt,
         error: wasCancelled ? undefined : msg,
+        resumeDir: tileErr?.resumeDir,
+        failedTileIndex: tileErr?.failedTileIndex,
       });
       if (wasCancelled) {
         send('log', `CANCELLED ${job.input}`);
@@ -379,6 +438,20 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  // Fast zero-base64 local image streaming for large outputs (e.g. 65 MP PNGs)
+  protocol.handle('xscalar-img', (request) => {
+    try {
+      const url = new URL(request.url);
+      const filePath = url.searchParams.get('p') || '';
+      if (!filePath || !isImagePath(filePath) || !fs.existsSync(filePath)) {
+        return new Response('Not found', { status: 404 });
+      }
+      return net.fetch(pathToFileURL(filePath).toString());
+    } catch {
+      return new Response('Bad request', { status: 400 });
+    }
+  });
+
   ipcMain.handle('settings:get', () => loadSettingsWithAutoDetect());
   ipcMain.handle('settings:set', (_e, s: Settings) => {
     const merged: Settings = {
@@ -420,17 +493,24 @@ app.whenReady().then(() => {
 
   ipcMain.handle('queue:get', () => normalizeRestoredJobs(readArrayJson<Job>(queueFile())));
   ipcMain.handle('queue:set', (_e, jobs: Job[]) => {
-    const stripped = jobs.map(({ id, input, output, status, error, progress, elapsedMs, inStat, outStat }) => ({
-      id,
-      input,
-      output,
-      status,
-      error,
-      progress,
-      elapsedMs,
-      inStat,
-      outStat,
-    }));
+    const stripped = jobs.map(
+      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize }) => ({
+        id,
+        input,
+        output,
+        status,
+        error,
+        progress,
+        elapsedMs,
+        inStat,
+        outStat,
+        resumeDir,
+        failedTileIndex,
+        flaggedTiles,
+        rerunTiles,
+        usedTileSize,
+      }),
+    );
     writeJson(queueFile(), stripped);
     return true;
   });
@@ -475,6 +555,14 @@ app.whenReady().then(() => {
       return false;
     }
   });
+  ipcMain.handle('media-url', (_e, p: string) => {
+    try {
+      if (!p || !isImagePath(p) || !fs.existsSync(p)) return null;
+      return `xscalar-img://local/?p=${encodeURIComponent(p)}&t=${Math.floor(fs.statSync(p).mtimeMs)}`;
+    } catch {
+      return null;
+    }
+  });
   ipcMain.handle('dataurl', (_e, p: string) => {
     try {
       const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
@@ -495,6 +583,11 @@ app.whenReady().then(() => {
 
   ipcMain.handle('queue:run', (_e, jobs: Job[], settings: Settings) => {
     void runQueue(jobs, settings);
+    return true;
+  });
+  ipcMain.handle('job:resume', (_e, job: Job, settings: Settings) => {
+    const resumeMap = job.resumeDir ? { [job.id]: job.resumeDir } : undefined;
+    void runQueue([job], settings, { resumeMap });
     return true;
   });
   ipcMain.handle('queue:cancel', () => {

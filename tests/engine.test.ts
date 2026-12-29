@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  auditTileSharpness,
   buildArgs,
   clampJpgQuality,
   computePixelStats,
+  computeShiftedTileGrid,
   computeTileGrid,
   DEFAULT_NAME_TEMPLATE,
   DEFAULT_SETTINGS,
@@ -13,17 +15,22 @@ import {
   featherAlpha,
   formatDuration,
   formatOutputName,
+  gpuModelKey,
   isImagePath,
   isProgressOnlyLine,
+  laplacianVariance,
+  meanAbsLumaDiff,
   needsPostProcess,
   nextFallbackTileSize,
   nextQueued,
   normalizeRestoredJobs,
   normalizeThreads,
   outputPath,
+  parseGpuName,
   parseProgress,
   removeCompleted,
   reorderItems,
+  resolveEffectiveTileSize,
   validateOutputStats,
 } from '../src/lib/engine';
 
@@ -188,5 +195,54 @@ describe('engine', () => {
     expect(validateOutputStats(computePixelStats(black, 'rgba'), inStats)).toMatch(/black/i);
     expect(validateOutputStats(computePixelStats(grey, 'rgba'), inStats)).toMatch(/grey|flat/i);
     expect(validateOutputStats(inStats, inStats)).toBeNull();
+  });
+
+  it('parses GPU name, persists tile size per GPU/model, computes shifted grid, and audits tile sharpness', () => {
+    const gpu = parseGpuName('[0 AMD Radeon RX6500 XT]  queueC=1[4]  queueG=0[8]');
+    expect(gpu).toBe('AMD Radeon RX6500 XT');
+    const key = gpuModelKey(gpu!, 'realesrgan-x4plus');
+    expect(
+      resolveEffectiveTileSize(
+        { tileSize: 256, model: 'realesrgan-x4plus', qualityMode: false, lastTileByGpuModel: { [key]: 128 } },
+        gpu,
+      ),
+    ).toBe(128);
+    expect(
+      resolveEffectiveTileSize(
+        { tileSize: 0, model: 'realesrgan-x4plus', qualityMode: false, lastTileByGpuModel: { [key]: 64 } },
+        gpu,
+      ),
+    ).toBe(64);
+
+    const shifted = computeShiftedTileGrid(1752, 2336, 576, 128);
+    expect(shifted[0].x).toBe(0);
+    expect(shifted[shifted.length - 1].x + shifted[shifted.length - 1].width).toBe(1752);
+    expect(shifted[1].x).toBeGreaterThan(0);
+
+    // Sharp checkerboard vs flat image Laplacian variance
+    const flat = new Uint8Array(16 * 16 * 4).fill(128);
+    const sharp = new Uint8Array(16 * 16 * 4);
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const v = (x + y) % 2 === 0 ? 255 : 0;
+        const o = (y * 16 + x) * 4;
+        sharp[o] = sharp[o + 1] = sharp[o + 2] = v;
+        sharp[o + 3] = 255;
+      }
+    }
+    expect(laplacianVariance(flat, 16, 16, 'rgba')).toBe(0);
+    expect(laplacianVariance(sharp, 16, 16, 'rgba')).toBeGreaterThan(10000);
+    expect(meanAbsLumaDiff(flat, flat, 'rgba')).toBe(0);
+    expect(meanAbsLumaDiff(flat, sharp, 'rgba')).toBeGreaterThan(100);
+
+    // Audit flags blurry tile and high overlap disagreement
+    const flags = auditTileSharpness([
+      { index: 0, col: 0, row: 0, inLapVar: 20, outLapVar: 80, maxOverlapDiff: 1.5 },
+      { index: 1, col: 1, row: 0, inLapVar: 20, outLapVar: 10, maxOverlapDiff: 2.0 },
+      { index: 2, col: 0, row: 1, inLapVar: 20, outLapVar: 85, maxOverlapDiff: 19.2 },
+    ]);
+    expect(flags.map((f) => f.index)).toEqual([1, 2]);
+    expect(flags[0].reasons.join(' ')).toMatch(/sharpness drop/i);
+    expect(flags[1].reasons.join(' ')).toMatch(/overlap disagreement/i);
   });
 });
