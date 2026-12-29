@@ -20,6 +20,10 @@ contextBridge.exposeInMainWorld('xscalar', {
   pickCustomOnnx: () => ipcRenderer.invoke('onnx:pick-custom'),
   importCustomOnnx: (srcPath: string, scale: 2 | 3 | 4, displayName: string) =>
     ipcRenderer.invoke('onnx:import-custom', srcPath, scale, displayName),
+  listFaceModels: () => ipcRenderer.invoke('face:list-models'),
+  downloadFaceModel: (modelId: string) => ipcRenderer.invoke('face:download-model', modelId),
+  cancelFaceDownload: () => ipcRenderer.invoke('face:cancel-download'),
+  deleteFaceModel: (modelId: string) => ipcRenderer.invoke('face:delete-model', modelId),
   getQueue: () => ipcRenderer.invoke('queue:get'),
   setQueue: (jobs: unknown) => ipcRenderer.invoke('queue:set', jobs),
   getHistory: () => ipcRenderer.invoke('history:get'),
@@ -47,4 +51,5 @@ contextBridge.exposeInMainWorld('xscalar', {
   onQueueDone: (cb: () => void) => subscribe<void>('queue-done', () => cb()),
   onEngineDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('engine-download-progress', cb),
   onOnnxDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('onnx-download-progress', cb),
+  onFaceDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('face-download-progress', cb),
 });

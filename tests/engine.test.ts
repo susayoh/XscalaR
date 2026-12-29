@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyAffine,
+  buildFeatheredFaceMask,
+  estimateSimilarityTransform,
+  FFHQ_512_LANDMARKS,
+  invertAffine,
+  nmsFaces,
+  rgbaToSignedNchw,
+  signedNchwToRgba,
+} from '../src/lib/face-restore';
+import {
   BUILTIN_MODELS,
   DEFAULT_ONNX_MODEL_ID,
   engineForModel,
@@ -344,5 +354,58 @@ describe('engine', () => {
     expect(computeJobOutputPath('C:\\in\\portrait.png', base, customJob)).toBe(
       'C:\\out\\portrait_x2_ultramix-balanced-4x.jpg',
     );
+  });
+
+  it('aligns 5-point face landmarks, builds feathered mask, applies NMS, and converts signed tensors', () => {
+    // Rotate, scale, and shift FFHQ landmarks, then recover inverse accurately
+    const cos = Math.cos(0.18);
+    const sin = Math.sin(0.18);
+    const scale = 1.75;
+    const srcPts = FFHQ_512_LANDMARKS.map((p) => ({
+      x: scale * (cos * p.x - sin * p.y) + 120,
+      y: scale * (sin * p.x + cos * p.y) + 80,
+    }));
+    const toAligned = estimateSimilarityTransform(srcPts, FFHQ_512_LANDMARKS);
+    const back = invertAffine(toAligned);
+    for (let i = 0; i < 5; i++) {
+      const mapped = applyAffine(toAligned, srcPts[i]);
+      expect(mapped.x).toBeCloseTo(FFHQ_512_LANDMARKS[i].x, 3);
+      expect(mapped.y).toBeCloseTo(FFHQ_512_LANDMARKS[i].y, 3);
+      const orig = applyAffine(back, mapped);
+      expect(orig.x).toBeCloseTo(srcPts[i].x, 3);
+      expect(orig.y).toBeCloseTo(srcPts[i].y, 3);
+    }
+
+    const mask = buildFeatheredFaceMask(64);
+    expect(mask[0]).toBe(0);
+    expect(mask[32 * 64 + 32]).toBe(1);
+    expect(mask[32 * 64 + 63]).toBe(0);
+
+    const lms: [
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+    ] = [srcPts[0], srcPts[1], srcPts[2], srcPts[3], srcPts[4]];
+    const kept = nmsFaces([
+      { bbox: { x: 10, y: 10, width: 100, height: 100 }, score: 0.95, landmarks: lms },
+      { bbox: { x: 15, y: 12, width: 98, height: 98 }, score: 0.80, landmarks: lms },
+      { bbox: { x: 300, y: 10, width: 90, height: 90 }, score: 0.90, landmarks: lms },
+    ]);
+    expect(kept).toHaveLength(2);
+    expect(kept[0].score).toBe(0.95);
+    expect(kept[1].score).toBe(0.90);
+
+    const rgba = new Uint8Array([0, 255, 128, 255]);
+    const signed = rgbaToSignedNchw(rgba, 1, 1);
+    expect(signed[0]).toBeCloseTo(-1, 3);
+    expect(signed[1]).toBeCloseTo(1, 3);
+    const rt = signedNchwToRgba(signed, 1, 1);
+    expect(rt.hasNonFinite).toBe(false);
+    expect([...rt.buffer]).toEqual([0, 255, 128, 255]);
+
+    signed[2] = Number.NaN;
+    expect(signedNchwToRgba(signed, 1, 1).hasNonFinite).toBe(true);
   });
 });

@@ -23,14 +23,22 @@ import {
   resolveJobSettings,
   Settings,
 } from '../src/lib/engine';
+import {
+  ALL_FACE_MODELS,
+  FACE_DETECTOR_SPEC,
+  resolveFaceModel,
+} from '../src/lib/face-restore';
 import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
+import { runFaceRestoreInWorker } from './face-runner';
 import {
+  deleteModelBySpec,
   deleteOnnxModel,
   downloadOnnxModel,
   getOnnxModelFilePath,
   importCustomOnnxModel,
   listDownloadedOnnxModels,
+  listModelsBySpecs,
 } from './onnx-manager';
 import { runOnnxInWorker } from './onnx-runner';
 import {
@@ -64,6 +72,8 @@ const historyFile = () => path.join(app.getPath('userData'), 'history.json');
 const queueFile = () => path.join(app.getPath('userData'), 'queue.json');
 const engineDir = () => path.join(app.getPath('userData'), 'engine');
 const onnxModelsDir = () => path.join(app.getPath('userData'), 'models', 'onnx');
+const faceModelsDir = () => path.join(app.getPath('userData'), 'models', 'face');
+let faceDownloadAbort: AbortController | null = null;
 
 function readObjectJson<T extends object>(file: string, fallback: T): T {
   try {
@@ -513,10 +523,63 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         onProgress: (pct) => {
           const elapsedMs = Date.now() - startedAt;
           const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
-          send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs, engine: jobEngine });
+          send('job-status', { id: job.id, status: 'running', progress: jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct, etaSeconds, elapsedMs, engine: jobEngine });
         },
         isCancelled,
       });
+
+      if (jobSettings.faceRestore && !isCancelled()) {
+        const faceSpec = resolveFaceModel(jobSettings.faceRestoreModel) || resolveFaceModel('gfpgan-1.4')!;
+        const ensureFaceFile = async (spec: typeof FACE_DETECTOR_SPEC) => {
+          const targetPath = getOnnxModelFilePath(spec, faceModelsDir());
+          if (!fs.existsSync(targetPath) || (spec.expectedBytes && fs.statSync(targetPath).size !== spec.expectedBytes)) {
+            send('log', `Downloading face model ${spec.displayName}…`);
+            const controller = new AbortController();
+            faceDownloadAbort = controller;
+            try {
+              await downloadOnnxModel(
+                spec,
+                faceModelsDir(),
+                (progress) => send('face-download-progress', progress),
+                controller.signal,
+              );
+            } finally {
+              faceDownloadAbort = null;
+            }
+          }
+          return targetPath;
+        };
+
+        const detectorPath = await ensureFaceFile(FACE_DETECTOR_SPEC);
+        const faceModelPath = await ensureFaceFile(faceSpec);
+        send('job-status', {
+          id: job.id,
+          status: 'running',
+          progress: 94,
+          elapsedMs: Date.now() - startedAt,
+          engine: jobEngine,
+        });
+        await runFaceRestoreInWorker(
+          {
+            outputPath: job.output,
+            detectorPath,
+            modelPath: faceModelPath,
+            modelSpec: faceSpec,
+            strength: jobSettings.faceRestoreStrength,
+            codeformerFidelity: jobSettings.codeformerFidelity,
+            preferredProvider: jobSettings.onnxProvider,
+            format: jobSettings.format,
+            jpgQuality: jobSettings.jpgQuality,
+          },
+          {
+            onWorker: (w) => {
+              currentWorker = w;
+            },
+            onLog: (line) => send('log', line),
+            isCancelled,
+          },
+        );
+      }
 
       const elapsedMs = Date.now() - startedAt;
       send('job-status', {
@@ -650,6 +713,34 @@ app.whenReady().then(() => {
   ipcMain.handle('onnx:list-models', () => {
     const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
     return listDownloadedOnnxModels(onnxModelsDir(), s.customOnnxModels || []);
+  });
+  ipcMain.handle('face:list-models', () => listModelsBySpecs(ALL_FACE_MODELS, faceModelsDir()));
+  ipcMain.handle('face:download-model', async (_e, modelId: string) => {
+    const spec = resolveFaceModel(modelId);
+    if (!spec) throw new Error(`Unknown face restore model: ${modelId}`);
+    if (faceDownloadAbort) throw new Error('Another face model download is already in progress.');
+    const controller = new AbortController();
+    faceDownloadAbort = controller;
+    try {
+      const filePath = await downloadOnnxModel(
+        spec,
+        faceModelsDir(),
+        (progress) => send('face-download-progress', progress),
+        controller.signal,
+      );
+      return { filePath, models: listModelsBySpecs(ALL_FACE_MODELS, faceModelsDir()) };
+    } finally {
+      faceDownloadAbort = null;
+    }
+  });
+  ipcMain.handle('face:cancel-download', () => {
+    faceDownloadAbort?.abort();
+    return true;
+  });
+  ipcMain.handle('face:delete-model', (_e, modelId: string) => {
+    const spec = resolveFaceModel(modelId);
+    if (spec) deleteModelBySpec(spec, faceModelsDir());
+    return { models: listModelsBySpecs(ALL_FACE_MODELS, faceModelsDir()) };
   });
   ipcMain.handle('onnx:download-model', async (_e, modelId: string) => {
     const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
@@ -860,6 +951,7 @@ app.on('before-quit', () => {
   cancelledAll = true;
   downloadAbort?.abort();
   onnxDownloadAbort?.abort();
+  faceDownloadAbort?.abort();
   current?.kill();
   if (currentWorker) void currentWorker.terminate();
 });

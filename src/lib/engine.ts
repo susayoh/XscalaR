@@ -1,3 +1,4 @@
+import type { FaceRestoreModelId } from './face-restore';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
 export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'ultrasharp-4x', '4xNomos8kSC', '4xLSDIRplusC', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
@@ -56,6 +57,10 @@ export interface Settings {
   onnxAllowFp16: boolean;
   customOnnxModels: ModelSpec[];
   lastOnnxTileByProviderModel: Record<string, number>;
+  faceRestore: boolean;
+  faceRestoreModel: FaceRestoreModelId;
+  faceRestoreStrength: number;
+  codeformerFidelity: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -83,6 +88,10 @@ export const DEFAULT_SETTINGS: Settings = {
   onnxAllowFp16: false,
   customOnnxModels: [],
   lastOnnxTileByProviderModel: {},
+  faceRestore: false,
+  faceRestoreModel: 'gfpgan-1.4',
+  faceRestoreStrength: 0.65,
+  codeformerFidelity: 0.7,
 };
 
 export function parseGpuName(line: string): string | null {
@@ -511,6 +520,10 @@ export type JobConfigOverride = Partial<
     | 'onnxTileSize'
     | 'onnxOverlap'
     | 'onnxProvider'
+    | 'faceRestore'
+    | 'faceRestoreModel'
+    | 'faceRestoreStrength'
+    | 'codeformerFidelity'
   >
 >;
 
@@ -533,6 +546,10 @@ export const JOB_OVERRIDE_KEYS: readonly (keyof JobConfigOverride)[] = [
   'onnxTileSize',
   'onnxOverlap',
   'onnxProvider',
+  'faceRestore',
+  'faceRestoreModel',
+  'faceRestoreStrength',
+  'codeformerFidelity',
 ] as const;
 
 export function pickJobConfigOverride(patch: Partial<Settings>): JobConfigOverride {

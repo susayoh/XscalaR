@@ -74,6 +74,10 @@ export interface XscalarBridge {
     scale: 2 | 3 | 4,
     displayName: string,
   ): Promise<{ spec: ModelSpec; settings: Settings; models: OnnxModelStatus[] }>;
+  listFaceModels?(): Promise<OnnxModelStatus[]>;
+  downloadFaceModel?(modelId: string): Promise<{ filePath: string; models: OnnxModelStatus[] }>;
+  cancelFaceDownload?(): Promise<boolean>;
+  deleteFaceModel?(modelId: string): Promise<{ models: OnnxModelStatus[] }>;
   getQueue(): Promise<Job[]>;
   setQueue(jobs: Job[]): Promise<boolean>;
   getHistory(): Promise<HistoryEntry[]>;
@@ -101,6 +105,7 @@ export interface XscalarBridge {
   onQueueDone(cb: () => void): () => void;
   onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
   onOnnxDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
+  onFaceDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
 }
 
 declare global {

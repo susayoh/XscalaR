@@ -384,3 +384,55 @@ export async function importCustomOnnxModel(
 export function isBuiltinOnnxModel(modelId: string): boolean {
   return ONNX_MODELS.some((m) => m.id === modelId);
 }
+
+export function listModelsBySpecs(specs: readonly ModelSpec[], modelsDir: string): OnnxModelStatus[] {
+  const verified = readVerifiedMap(modelsDir);
+  return specs.map((spec) => {
+    const filePath = getOnnxModelFilePath(spec, modelsDir);
+    let downloaded = false;
+    let bytes = 0;
+    try {
+      const st = fs.statSync(filePath);
+      if (st.isFile() && st.size > 0) {
+        downloaded = true;
+        bytes = st.size;
+      }
+    } catch {
+      downloaded = false;
+    }
+    const v = verified[spec.id];
+    const sha256Verified = Boolean(
+      downloaded &&
+        v &&
+        v.bytes === bytes &&
+        (!spec.sha256 || v.sha256.toLowerCase() === spec.sha256.toLowerCase()),
+    );
+    return {
+      id: spec.id,
+      displayName: spec.displayName,
+      fileName: spec.fileName || path.basename(filePath),
+      filePath,
+      downloaded,
+      bytes,
+      expectedBytes: spec.expectedBytes,
+      sha256: spec.sha256,
+      sha256Verified,
+      isCustom: false,
+    };
+  });
+}
+
+export function deleteModelBySpec(spec: ModelSpec, modelsDir: string): boolean {
+  const resolvedModelsDir = path.resolve(modelsDir);
+  const filePath = path.resolve(getOnnxModelFilePath(spec, modelsDir));
+  const partPath = `${filePath}.part`;
+  if (!filePath.toLowerCase().startsWith(resolvedModelsDir.toLowerCase() + path.sep)) {
+    throw new Error('Refusing to delete file outside models directory.');
+  }
+  fs.rmSync(filePath, { force: true });
+  fs.rmSync(partPath, { force: true });
+  const verified = readVerifiedMap(modelsDir);
+  delete verified[spec.id];
+  writeVerifiedMap(modelsDir, verified);
+  return true;
+}
