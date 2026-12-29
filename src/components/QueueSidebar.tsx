@@ -17,6 +17,7 @@ interface QueueSidebarProps {
   onReorder: (fromIndex: number, toIndex: number) => void;
   onRemoveItem: (id: string) => void;
   onCancelItem: (id: string) => void;
+  onResumeItem?: (id: string) => void;
   onRemoveDone: () => void;
   onClearQueue: () => void;
   onReopenHistory: (entry: HistoryEntry) => void;
@@ -44,6 +45,7 @@ export function QueueSidebar({
   onReorder,
   onRemoveItem,
   onCancelItem,
+  onResumeItem,
   onRemoveDone,
   onClearQueue,
   onReopenHistory,
@@ -248,6 +250,28 @@ export function QueueSidebar({
                         className="h-full bg-[#D97757] transition-all duration-150"
                         style={{ width: `${Math.max(2, Math.min(100, it.progress ?? 0))}%` }}
                       />
+                    </div>
+                  )}
+
+                  {it.status === 'error' && it.resumeDir && onResumeItem && (
+                    <button
+                      disabled={running}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onResumeItem(it.id);
+                      }}
+                      className="mt-1.5 w-full py-1 px-2 rounded bg-[#D97757]/15 hover:bg-[#D97757]/25 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757] cursor-pointer disabled:opacity-40"
+                    >
+                      Resume failed tiles{it.failedTileIndex != null ? ` (from #${it.failedTileIndex + 1})` : ''}
+                    </button>
+                  )}
+
+                  {it.status === 'done' && it.flaggedTiles && it.flaggedTiles.length > 0 && (
+                    <div
+                      className="mt-1 text-[9px] font-mono text-amber-300/90 truncate"
+                      title={`Flagged tiles: ${it.flaggedTiles.map((x) => x + 1).join(', ')}; Rerun: ${(it.rerunTiles || []).map((x) => x + 1).join(', ')}`}
+                    >
+                      Audit: {it.flaggedTiles.length} flagged, {it.rerunTiles?.length ?? 0} rerun
                     </div>
                   )}
                 </div>

@@ -69,13 +69,23 @@ export default function App() {
     return ok;
   }, []);
 
+  const loadImageUrl = useCallback(async (filePath: string): Promise<string | null> => {
+    const b = bridge();
+    if (!b) return null;
+    if (b.mediaUrl) {
+      const m = await b.mediaUrl(filePath);
+      if (m) return m;
+    }
+    return b.dataUrl(filePath);
+  }, []);
+
   const hydrateItemAssets = useCallback(async (list: QueueItem[]) => {
     const b = bridge();
     if (!b) return;
     for (const item of list) {
       const [inStat, thumb, outExists] = await Promise.all([
         b.stat(item.input),
-        b.dataUrl(item.input),
+        loadImageUrl(item.input),
         item.status === 'done' || item.status === 'skipped' ? b.fileExists(item.output) : Promise.resolve(false),
       ]);
       let outStat = item.outStat;
@@ -83,7 +93,7 @@ export default function App() {
       if (outExists) {
         [outStat, outThumb] = await Promise.all([
           b.stat(item.output),
-          b.dataUrl(item.output).then((u) => u || undefined),
+          loadImageUrl(item.output).then((u) => u || undefined),
         ]);
       }
       setItems((prev) =>
@@ -100,7 +110,7 @@ export default function App() {
         ),
       );
     }
-  }, []);
+  }, [loadImageUrl]);
 
   // Load settings, history, persisted queue, and subscribe to IPC events
   useEffect(() => {
@@ -144,6 +154,11 @@ export default function App() {
                 etaSeconds: s.etaSeconds,
                 elapsedMs: s.elapsedMs ?? it.elapsedMs,
                 outStat: s.outputStat || it.outStat,
+                resumeDir: s.status === 'done' || s.status === 'skipped' ? undefined : (s.resumeDir ?? it.resumeDir),
+                failedTileIndex: s.status === 'done' || s.status === 'skipped' ? undefined : (s.failedTileIndex ?? it.failedTileIndex),
+                flaggedTiles: s.flaggedTiles ?? it.flaggedTiles,
+                rerunTiles: s.rerunTiles ?? it.rerunTiles,
+                usedTileSize: s.usedTileSize ?? it.usedTileSize,
               }
             : it,
         ),
@@ -151,13 +166,15 @@ export default function App() {
       if (s.status === 'done' || s.status === 'skipped') {
         const it = itemsRef.current.find((x) => x.id === s.id);
         if (it) {
-          void b.dataUrl(it.output).then((u) => {
+          void loadImageUrl(it.output).then((u) => {
             if (!u) return;
             setItems((prev) => prev.map((x) => (x.id === s.id ? { ...x, outThumb: u } : x)));
           });
         }
       }
     });
+
+    const offSettingsUpdated = b.onSettingsUpdated ? b.onSettingsUpdated((next) => setSettings(next)) : () => {};
 
     const offQueueDone = b.onQueueDone(() => {
       setRunning(false);
@@ -202,10 +219,11 @@ export default function App() {
     return () => {
       offLog();
       offJobStatus();
+      offSettingsUpdated();
       offQueueDone();
       offDownload();
     };
-  }, [hydrateItemAssets, refreshEngineExists, showNotice]);
+  }, [hydrateItemAssets, loadImageUrl, refreshEngineExists, showNotice]);
 
   // Persist queue to userData (debounced so frequent progress ticks don't thrash disk)
   useEffect(() => {
@@ -268,7 +286,7 @@ export default function App() {
         }),
         status: 'queued',
       };
-      const [inStat, thumb] = await Promise.all([b.stat(input), b.dataUrl(input)]);
+      const [inStat, thumb] = await Promise.all([b.stat(input), loadImageUrl(input)]);
       item.inStat = inStat;
       item.thumb = thumb || undefined;
       fresh.push(item);
@@ -277,7 +295,7 @@ export default function App() {
       setItems((p) => [...p, ...fresh]);
       setSelected((cur) => cur || fresh[0].id);
     }
-  }, []);
+  }, [loadImageUrl]);
 
   const runAll = useCallback(async () => {
     const b = bridge();
@@ -358,6 +376,34 @@ export default function App() {
       setDownloading(false);
     }
   }, [showNotice]);
+
+  const handleResumeItem = useCallback(
+    async (id: string) => {
+      const b = bridge();
+      if (!b || !b.resumeJob) return;
+      const target = itemsRef.current.find((i) => i.id === id);
+      if (!target || !target.resumeDir) return;
+      const s = settingsRef.current;
+      if (!s.exePath || !(await b.fileExists(s.exePath))) {
+        setSettingsOpen(true);
+        return;
+      }
+      setItems((prev) =>
+        prev.map((x) => (x.id === id ? { ...x, status: 'queued', error: undefined, progress: 0 } : x)),
+      );
+      activeRunMetaRef.current = {
+        ids: [id],
+        model: s.model,
+        scale: effectiveScale(s),
+        format: s.format,
+        nameTemplate: s.nameTemplate,
+      };
+      setRunning(true);
+      const { thumb: _t, outThumb: _ot, ...jobOnly } = target;
+      await b.resumeJob({ ...jobOnly, status: 'queued', error: undefined }, s);
+    },
+    [],
+  );
 
   const handleReopenHistory = useCallback(
     (entry: HistoryEntry) => {
@@ -513,6 +559,7 @@ export default function App() {
             setSelected((cur) => (cur === id ? null : cur));
           }}
           onCancelItem={(id) => void bridge()?.cancelJob(id)}
+          onResumeItem={(id) => void handleResumeItem(id)}
           onRemoveDone={() => {
             setItems((prev) => removeCompleted(prev));
             setSelected(null);
@@ -711,16 +758,44 @@ export default function App() {
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={settings.overlappedTiling}
-                  onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
+                  checked={settings.qualityMode}
+                  onChange={(e) =>
+                    save({
+                      ...settings,
+                      qualityMode: e.target.checked,
+                      ...(e.target.checked ? { overlappedTiling: true, tileOverlap: 128, tileSize: 128, threads: '1:1:1', tta: true } : {}),
+                    })
+                  }
                   className="accent-[#D97757] w-3.5 h-3.5"
                 />
-                <span className="text-[11px] text-[#A6A29A]">Overlapped tiling ({settings.tileOverlap}px)</span>
+                <span className="text-[11px] text-[#ECEAE4] font-medium">Quality Mode</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={settings.tta}
+                  checked={settings.overlappedTiling || settings.qualityMode}
+                  disabled={settings.qualityMode}
+                  onChange={(e) => save({ ...settings, overlappedTiling: e.target.checked })}
+                  className="accent-[#D97757] w-3.5 h-3.5"
+                />
+                <span className="text-[11px] text-[#A6A29A]">
+                  Overlapped tiling ({settings.qualityMode ? 128 : settings.tileOverlap}px)
+                </span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.shiftedPass}
+                  onChange={(e) => save({ ...settings, shiftedPass: e.target.checked })}
+                  className="accent-[#D97757] w-3.5 h-3.5"
+                />
+                <span className="text-[11px] text-[#A6A29A]">Shifted Pass 2 (blend)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.tta || settings.qualityMode}
+                  disabled={settings.qualityMode}
                   onChange={(e) => save({ ...settings, tta: e.target.checked })}
                   className="accent-[#D97757] w-3.5 h-3.5"
                 />

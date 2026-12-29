@@ -20,45 +20,81 @@ const btnCls =
 const activeBtnCls =
   'inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#D97757] bg-[#D97757]/15 border border-[#D97757]/60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer';
 
-function detectImageTransparency(src: string): Promise<boolean> {
-  if (!src || /^data:image\/jpe?g/i.test(src)) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const maxSide = 256;
-        const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
-        const w = Math.max(1, Math.round(img.naturalWidth * scale));
-        const h = Math.max(1, Math.round(img.naturalHeight * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          resolve(false);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        const data = ctx.getImageData(0, 0, w, h).data;
-        for (let i = 3; i < data.length; i += 4) {
-          if (data[i] < 255) {
-            resolve(true);
-            return;
-          }
-        }
-        resolve(false);
-      } catch {
-        resolve(false);
-      }
-    };
-    img.onerror = () => resolve(false);
-    img.src = src;
-  });
-}
-
 const LOUPE_SIZE = 216;
 const LOUPE_RADIUS = LOUPE_SIZE / 2;
 const LOUPE_ZOOMS = [2, 3, 4, 5, 6, 8] as const;
+
+type DecodedSource = ImageBitmap | HTMLImageElement;
+
+async function preloadAndDetectAlpha(src: string): Promise<{ source: DecodedSource; width: number; height: number; hasAlpha: boolean } | null> {
+  if (!src) return null;
+  try {
+    const img = new Image();
+    img.decoding = 'sync';
+    if (/^https?:/i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.src = src;
+    if (typeof img.decode === 'function') {
+      try {
+        await img.decode();
+      } catch {
+        if (!img.complete) {
+          await new Promise<void>((resolve, reject) => {
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error('load failed'));
+          });
+        }
+      }
+    } else if (!img.complete) {
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('load failed'));
+      });
+    }
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    if (width <= 0 || height <= 0) return null;
+    let source: DecodedSource = img;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        source = await createImageBitmap(img);
+      } catch {
+        source = img;
+      }
+    }
+
+    let hasAlpha = false;
+    if (!/^data:image\/jpe?g/i.test(src) && !/\.jpe?g(?:[&?]|$)/i.test(decodeURIComponent(src))) {
+      try {
+        const maxSide = 256;
+        const s = Math.min(1, maxSide / Math.max(1, width, height));
+        const cw = Math.max(1, Math.round(width * s));
+        const ch = Math.max(1, Math.round(height * s));
+        const c = document.createElement('canvas');
+        c.width = cw;
+        c.height = ch;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(source, 0, 0, cw, ch);
+          const data = ctx.getImageData(0, 0, cw, ch).data;
+          for (let i = 3; i < data.length; i += 4) {
+            if (data[i] < 255) {
+              hasAlpha = true;
+              break;
+            }
+          }
+        }
+      } catch {
+        hasAlpha = false;
+      }
+    }
+
+    return { source, width, height, hasAlpha };
+  } catch {
+    return null;
+  }
+}
 
 export function CompareViewer({
   beforeSrc,
@@ -84,21 +120,25 @@ export function CompareViewer({
   const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 800, h: 600 });
   const [loupeEnabled, setLoupeEnabled] = useState(false);
   const [loupeZoom, setLoupeZoom] = useState<number>(5);
-  const [loupePos, setLoupePos] = useState<{
-    clientX: number;
-    clientY: number;
-    u: number;
-    v: number;
-    source: 'slider' | 'before' | 'after';
-  } | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const sbsBeforeRef = useRef<HTMLImageElement>(null);
   const sbsAfterRef = useRef<HTMLImageElement>(null);
-  const panStart = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const sliderBeforeRef = useRef<HTMLImageElement>(null);
+  const sliderAfterRef = useRef<HTMLImageElement>(null);
+  const loupeElRef = useRef<HTMLDivElement>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const loupeBadgeRef = useRef<HTMLDivElement>(null);
+
+  const beforeDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
+  const afterDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
+  const beforeAlphaRef = useRef(false);
+  const afterAlphaRef = useRef(false);
+  const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
+  // Measure preview viewport
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -120,44 +160,80 @@ export function CompareViewer({
     setAfterNatural(null);
   }, [beforeSrc, afterSrc]);
 
-  // Only show checkerboard if either image actually contains transparent pixels
+  // Eagerly preload & decode before/after into GPU-backed ImageBitmaps so loupe opens in <5ms
   useEffect(() => {
     let cancelled = false;
-    const sources = [beforeSrc, afterSrc].filter((s): s is string => Boolean(s));
-    if (!sources.length) {
-      setHasTransparency(false);
+    const prev = beforeDecodedRef.current?.source;
+    beforeDecodedRef.current = null;
+    beforeAlphaRef.current = false;
+    if (!beforeSrc) {
+      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      setHasTransparency(afterAlphaRef.current);
       return;
     }
-    void Promise.all(sources.map(detectImageTransparency)).then((results) => {
-      if (!cancelled) setHasTransparency(results.some(Boolean));
+    void preloadAndDetectAlpha(beforeSrc).then((res) => {
+      if (cancelled) {
+        if (res?.source && typeof ImageBitmap !== 'undefined' && res.source instanceof ImageBitmap) res.source.close();
+        return;
+      }
+      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      if (res) {
+        beforeDecodedRef.current = { source: res.source, width: res.width, height: res.height };
+        beforeAlphaRef.current = res.hasAlpha;
+        setBeforeNatural({ w: res.width, h: res.height });
+        setHasTransparency(beforeAlphaRef.current || afterAlphaRef.current);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [beforeSrc, afterSrc]);
+  }, [beforeSrc]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const prev = afterDecodedRef.current?.source;
+    afterDecodedRef.current = null;
+    afterAlphaRef.current = false;
+    if (!afterSrc) {
+      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      setHasTransparency(beforeAlphaRef.current);
+      return;
+    }
+    void preloadAndDetectAlpha(afterSrc).then((res) => {
+      if (cancelled) {
+        if (res?.source && typeof ImageBitmap !== 'undefined' && res.source instanceof ImageBitmap) res.source.close();
+        return;
+      }
+      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      if (res) {
+        afterDecodedRef.current = { source: res.source, width: res.width, height: res.height };
+        afterAlphaRef.current = res.hasAlpha;
+        setAfterNatural({ w: res.width, h: res.height });
+        setHasTransparency(beforeAlphaRef.current || afterAlphaRef.current);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [afterSrc]);
 
   const refBeforeW = beforeNatural?.w || beforeStat?.width || 800;
   const refBeforeH = beforeNatural?.h || beforeStat?.height || 600;
   const refAfterW = afterNatural?.w || afterStat?.width || refBeforeW;
   const refAfterH = afterNatural?.h || afterStat?.height || refBeforeH;
 
-  // Base reference height: after image when present, otherwise before image
   const baseH = afterSrc ? refAfterH : refBeforeH;
   const beforeAspect = refBeforeW / Math.max(1, refBeforeH);
   const afterAspect = refAfterW / Math.max(1, refAfterH);
-
-  // In side-by-side mode, both images share the exact same base height so displayed heights match identically
   const baseBeforeW = afterSrc ? baseH * beforeAspect : refBeforeW;
   const baseAfterW = baseH * afterAspect;
-  const sideGap = 16;
-  const sideLabelReserve = 28;
 
   const fitScale =
     sideBySide && afterSrc
       ? Math.min(
           1,
-          Math.max(0.05, (viewport.w - 48 - sideGap) / Math.max(1, baseBeforeW + baseAfterW)),
-          Math.max(0.05, (viewport.h - 48 - sideLabelReserve) / Math.max(1, baseH)),
+          Math.max(0.05, (viewport.w - 64) / Math.max(1, baseBeforeW + baseAfterW)),
+          Math.max(0.05, (viewport.h - 76) / Math.max(1, baseH)),
         )
       : Math.min(
           1,
@@ -166,10 +242,167 @@ export function CompareViewer({
         );
 
   const effectiveZoom = zoomMode === 'fit' ? fitScale : zoomMode === 'actual' ? 1 : zoom;
+  const screenGap = 16 / Math.max(0.08, effectiveZoom);
 
-  const renderH = Math.max(1, Math.round(baseH * effectiveZoom));
-  const renderBeforeW = Math.max(1, Math.round(baseBeforeW * effectiveZoom));
-  const renderAfterW = Math.max(1, Math.round(baseAfterW * effectiveZoom));
+  // Instant canvas-based loupe rendering (imperative, zero React re-render per pointermove!)
+  const hideLoupe = useCallback(() => {
+    const el = loupeElRef.current;
+    if (el) {
+      el.style.opacity = '0';
+      el.style.visibility = 'hidden';
+      el.setAttribute('data-loupe-visible', 'false');
+    }
+  }, []);
+
+  const drawLoupeAt = useCallback(
+    (clientX: number, clientY: number) => {
+      lastPointerRef.current = { clientX, clientY };
+      const el = loupeElRef.current;
+      const canvas = loupeCanvasRef.current;
+      if (!el || !canvas || !loupeEnabled || !beforeSrc || !afterSrc) {
+        hideLoupe();
+        return;
+      }
+
+      const containerRect = containerRef.current?.getBoundingClientRect();
+      if (!containerRect) {
+        hideLoupe();
+        return;
+      }
+
+      let hit: { u: number; v: number; source: 'slider' | 'before' | 'after' } | null = null;
+      if (!sideBySide && stageRef.current) {
+        const r = stageRef.current.getBoundingClientRect();
+        if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+          hit = {
+            u: (clientX - r.left) / Math.max(1, r.width),
+            v: (clientY - r.top) / Math.max(1, r.height),
+            source: 'slider',
+          };
+        }
+      } else if (sideBySide) {
+        const targets: Array<[HTMLImageElement | null, 'before' | 'after']> = [
+          [sbsBeforeRef.current, 'before'],
+          [sbsAfterRef.current, 'after'],
+        ];
+        for (const [imgEl, source] of targets) {
+          if (!imgEl) continue;
+          const r = imgEl.getBoundingClientRect();
+          if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+            hit = {
+              u: (clientX - r.left) / Math.max(1, r.width),
+              v: (clientY - r.top) / Math.max(1, r.height),
+              source,
+            };
+            break;
+          }
+        }
+      }
+
+      if (!hit) {
+        hideLoupe();
+        return;
+      }
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pxSize = Math.round(LOUPE_SIZE * dpr);
+      if (canvas.width !== pxSize || canvas.height !== pxSize) {
+        canvas.width = pxSize;
+        canvas.height = pxSize;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const fallbackFromImg = (el: HTMLImageElement | null) =>
+        el && el.complete && el.naturalWidth > 0
+          ? { source: el as DecodedSource, width: el.naturalWidth, height: el.naturalHeight }
+          : null;
+      const beforeDec =
+        beforeDecodedRef.current || fallbackFromImg(sliderBeforeRef.current) || fallbackFromImg(sbsBeforeRef.current);
+      const afterDec =
+        afterDecodedRef.current || fallbackFromImg(sliderAfterRef.current) || fallbackFromImg(sbsAfterRef.current);
+      if (!beforeDec && !afterDec) {
+        hideLoupe();
+        return;
+      }
+
+      // Compute visible patch in normalized image space based on current zoom * loupeZoom
+      const screenAfterW = baseAfterW * effectiveZoom;
+      const screenAfterH = baseH * effectiveZoom;
+      const normHalfW = LOUPE_RADIUS / Math.max(1, screenAfterW * loupeZoom);
+      const normHalfH = LOUPE_RADIUS / Math.max(1, screenAfterH * loupeZoom);
+
+      const drawLayer = (dec: { source: DecodedSource; width: number; height: number } | null) => {
+        if (!dec) return;
+        const sx = (hit!.u - normHalfW) * dec.width;
+        const sy = (hit!.v - normHalfH) * dec.height;
+        const sw = normHalfW * 2 * dec.width;
+        const sh = normHalfH * 2 * dec.height;
+        // Disable smoothing when magnifying >= 2x native pixels so individual pixels stay crisp
+        const magRatio = pxSize / Math.max(1, sw);
+        ctx.imageSmoothingEnabled = magRatio < 2;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(dec.source, sx, sy, sw, sh, 0, 0, pxSize, pxSize);
+      };
+
+      ctx.clearRect(0, 0, pxSize, pxSize);
+      ctx.fillStyle = '#141311';
+      ctx.fillRect(0, 0, pxSize, pxSize);
+
+      // Draw After across entire circle
+      drawLayer(afterDec);
+
+      // Clip Before side matching exact slider position
+      const splitPx =
+        hit.source === 'slider'
+          ? (LOUPE_RADIUS + (split / 100 - hit.u) * screenAfterW * loupeZoom) * dpr
+          : (split / 100) * pxSize;
+      const clampedSplitPx = Math.max(0, Math.min(pxSize, splitPx));
+
+      if (clampedSplitPx > 0 && beforeDec) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, clampedSplitPx, pxSize);
+        ctx.clip();
+        drawLayer(beforeDec);
+        ctx.restore();
+      }
+
+      // Draw crisp vertical terracotta split line only (NO crosshair!)
+      if (clampedSplitPx > 0 && clampedSplitPx < pxSize) {
+        ctx.fillStyle = '#D97757';
+        const lineW = Math.max(2, Math.round(2 * dpr));
+        ctx.fillRect(Math.round(clampedSplitPx - lineW / 2), 0, lineW, pxSize);
+      }
+
+      const relX = clientX - containerRect.left - LOUPE_RADIUS;
+      const relY = clientY - containerRect.top - LOUPE_RADIUS;
+      el.style.transform = `translate3d(${Math.round(relX)}px, ${Math.round(relY)}px, 0)`;
+      el.style.opacity = '1';
+      el.style.visibility = 'visible';
+      el.setAttribute('data-loupe-visible', 'true');
+      const badge = loupeBadgeRef.current;
+      if (badge) {
+        badge.textContent = `${loupeZoom}x · ${Math.round(split)}%`;
+      }
+    },
+    [afterSrc, baseAfterW, baseH, beforeSrc, effectiveZoom, hideLoupe, loupeEnabled, loupeZoom, sideBySide, split],
+  );
+
+  // Redraw loupe immediately when toggled via Z, zoom/split changes, or images finish decoding
+  useEffect(() => {
+    if (!loupeEnabled) {
+      hideLoupe();
+      return;
+    }
+    const pt = lastPointerRef.current;
+    if (pt) {
+      drawLoupeAt(pt.clientX, pt.clientY);
+    } else if (containerRef.current) {
+      const r = containerRef.current.getBoundingClientRect();
+      drawLoupeAt(r.left + r.width / 2, r.top + r.height / 2);
+    }
+  }, [drawLoupeAt, hideLoupe, loupeEnabled, loupeZoom, split, effectiveZoom, sideBySide, beforeNatural, afterNatural]);
 
   const setFit = useCallback(() => {
     setZoomMode('fit');
@@ -193,13 +426,35 @@ export function CompareViewer({
     [fitScale, zoomMode],
   );
 
-  // Keyboard shortcuts: arrows nudge slider, L toggles loupe, Esc closes loupe
+  // Double-click zooms in centered on exact cursor position; double-click again returns to Fit
+  const handleDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!beforeSrc || !containerRef.current) return;
+      if (zoomMode !== 'fit') {
+        setFit();
+        return;
+      }
+      const rect = containerRef.current.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      const z0 = effectiveZoom;
+      const z1 = fitScale < 0.95 ? 1 : Math.min(4, Math.max(2, Number((fitScale * 2).toFixed(2))));
+      const nextPanX = cx - ((cx - pan.x) * z1) / z0;
+      const nextPanY = cy - ((cy - pan.y) * z1) / z0;
+      setPan({ x: nextPanX, y: nextPanY });
+      setZoom(z1);
+      setZoomMode(z1 === 1 ? 'actual' : 'custom');
+    },
+    [beforeSrc, effectiveZoom, fitScale, pan.x, pan.y, setFit, zoomMode],
+  );
+
+  // Keyboard shortcuts: Z toggles loupe, Esc closes loupe, Arrows nudge split
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-      if (e.key.toLowerCase() === 'l' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (!beforeSrc) return;
+      if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!beforeSrc || !afterSrc) return;
         e.preventDefault();
         setLoupeEnabled((v) => !v);
         return;
@@ -208,7 +463,7 @@ export function CompareViewer({
         e.preventDefault();
         e.stopPropagation();
         setLoupeEnabled(false);
-        setLoupePos(null);
+        hideLoupe();
         return;
       }
       if (!afterSrc || sideBySide) return;
@@ -222,68 +477,7 @@ export function CompareViewer({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [afterSrc, beforeSrc, loupeEnabled, sideBySide]);
-
-  const updateLoupe = useCallback(
-    (clientX: number, clientY: number) => {
-      lastPointerRef.current = { clientX, clientY };
-      if (!loupeEnabled || !beforeSrc) {
-        setLoupePos(null);
-        return;
-      }
-      const containerRect = containerRef.current?.getBoundingClientRect();
-      if (!containerRect) return;
-      const relX = clientX - containerRect.left;
-      const relY = clientY - containerRect.top;
-
-      if (!sideBySide && afterSrc && stageRef.current) {
-        const r = stageRef.current.getBoundingClientRect();
-        if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-          setLoupePos({
-            clientX: relX,
-            clientY: relY,
-            u: (clientX - r.left) / Math.max(1, r.width),
-            v: (clientY - r.top) / Math.max(1, r.height),
-            source: 'slider',
-          });
-          return;
-        }
-      }
-
-      if (sideBySide && afterSrc) {
-        const targets: Array<[HTMLImageElement | null, 'before' | 'after']> = [
-          [sbsBeforeRef.current, 'before'],
-          [sbsAfterRef.current, 'after'],
-        ];
-        for (const [el, source] of targets) {
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
-          if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-            setLoupePos({
-              clientX: relX,
-              clientY: relY,
-              u: (clientX - r.left) / Math.max(1, r.width),
-              v: (clientY - r.top) / Math.max(1, r.height),
-              source,
-            });
-            return;
-          }
-        }
-      }
-
-      setLoupePos(null);
-    },
-    [afterSrc, beforeSrc, loupeEnabled, sideBySide],
-  );
-
-  // Immediately show loupe under stationary cursor when toggled via L
-  useEffect(() => {
-    if (loupeEnabled && lastPointerRef.current) {
-      updateLoupe(lastPointerRef.current.clientX, lastPointerRef.current.clientY);
-    } else if (!loupeEnabled) {
-      setLoupePos(null);
-    }
-  }, [loupeEnabled, updateLoupe]);
+  }, [afterSrc, beforeSrc, hideLoupe, loupeEnabled, sideBySide]);
 
   const updateSplitFromClientX = useCallback((clientX: number) => {
     const el = stageRef.current;
@@ -299,17 +493,18 @@ export function CompareViewer({
     const onMove = (e: PointerEvent) => {
       if (isDraggingSplit) {
         updateSplitFromClientX(e.clientX);
-      } else if (isPanning && panStart.current) {
+      } else if (isPanning && panStartRef.current) {
         setPan({
-          x: panStart.current.px + (e.clientX - panStart.current.x),
-          y: panStart.current.py + (e.clientY - panStart.current.y),
+          x: panStartRef.current.px + (e.clientX - panStartRef.current.x),
+          y: panStartRef.current.py + (e.clientY - panStartRef.current.y),
         });
       }
+      if (loupeEnabled) drawLoupeAt(e.clientX, e.clientY);
     };
     const onUp = () => {
       setIsDraggingSplit(false);
       setIsPanning(false);
-      panStart.current = null;
+      panStartRef.current = null;
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -317,32 +512,21 @@ export function CompareViewer({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [isDraggingSplit, isPanning, updateSplitFromClientX]);
-
-  const canPan = zoomMode !== 'fit' || effectiveZoom > fitScale + 0.01;
+  }, [drawLoupeAt, isDraggingSplit, isPanning, loupeEnabled, updateSplitFromClientX]);
 
   const beginPan = (e: React.PointerEvent) => {
+    if (!beforeSrc) return;
+    if (e.button !== 0 && e.button !== 1) return;
     e.preventDefault();
     setIsPanning(true);
-    panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+    panStartRef.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
   };
 
-  const onStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!afterSrc || sideBySide) return;
-    if (e.button === 1 || (canPan && e.button === 0)) {
-      beginPan(e);
-      return;
-    }
-    if (e.button === 0) {
-      e.preventDefault();
-      setIsDraggingSplit(true);
-      updateSplitFromClientX(e.clientX);
-    }
-  };
-
-  const onContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!canPan || e.target !== containerRef.current) return;
-    beginPan(e);
+  // Slider moves ONLY by dragging the center handle — dragging anywhere else pans the image!
+  const onHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setIsDraggingSplit(true);
   };
 
   const onWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -353,16 +537,11 @@ export function CompareViewer({
     }
   };
 
-  const onHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    setIsDraggingSplit(true);
-  };
-
   const isCompleted = status === 'done' || status === 'skipped';
   const zoomLabel = zoomMode === 'fit' ? `Fit (${Math.round(effectiveZoom * 100)}%)` : `${Math.round(effectiveZoom * 100)}%`;
   const beforeDim = beforeStat?.width ? `${beforeStat.width}×${beforeStat.height}` : beforeNatural ? `${beforeNatural.w}×${beforeNatural.h}` : '';
   const afterDim = afterStat?.width ? `${afterStat.width}×${afterStat.height}` : afterNatural ? `${afterNatural.w}×${afterNatural.h}` : '';
+  const invScale = 1 / Math.max(0.05, effectiveZoom);
 
   return (
     <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -380,7 +559,7 @@ export function CompareViewer({
             setPan({ x: 0, y: 0 });
             setZoomMode('fit');
           }}
-          title="Before/after slider (use ← → arrow keys)"
+          title="Before/after slider (drag center handle)"
         >
           Slider
         </button>
@@ -420,11 +599,8 @@ export function CompareViewer({
         <button
           className={loupeEnabled ? activeBtnCls : btnCls}
           disabled={!afterSrc}
-          onClick={() => {
-            setLoupeEnabled((v) => !v);
-            setLoupePos(null);
-          }}
-          title="Toggle circular loupe magnifier (L to toggle, Esc to close)"
+          onClick={() => setLoupeEnabled((v) => !v)}
+          title="Toggle circular loupe magnifier (Z to toggle, Esc to close)"
         >
           Loupe
         </button>
@@ -467,20 +643,16 @@ export function CompareViewer({
       <div
         ref={containerRef}
         onWheel={onWheel}
-        onPointerDown={onContainerPointerDown}
-        onPointerMove={(e) => updateLoupe(e.clientX, e.clientY)}
-        onPointerLeave={() => setLoupePos(null)}
-        onDoubleClick={() => {
-          if (!beforeSrc) return;
-          if (zoomMode === 'fit') setActual();
-          else setFit();
-        }}
+        onPointerDown={beginPan}
+        onPointerMove={(e) => drawLoupeAt(e.clientX, e.clientY)}
+        onPointerLeave={hideLoupe}
+        onDoubleClick={handleDoubleClick}
         className={`relative flex-1 overflow-hidden flex items-center justify-center min-h-0 select-none ${
           hasTransparency ? 'checker-bg' : 'bg-[#141311]'
-        } ${isPanning ? 'cursor-grabbing' : loupeEnabled && loupePos ? 'cursor-crosshair' : canPan ? 'cursor-grab' : ''}`}
+        } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-crosshair' : beforeSrc ? 'cursor-grab' : ''}`}
       >
         {!beforeSrc && (
-          <div className="text-center px-6 space-y-2">
+          <div className="text-center px-6 space-y-2 pointer-events-none">
             <div className="text-sm font-medium text-[#ECEAE4]">Drop images or a folder to begin</div>
             <p className="text-xs text-[#6E6A63]">
               Supports PNG, JPG, WebP, BMP · Ctrl+O to browse · Ctrl+V to paste from clipboard
@@ -488,134 +660,129 @@ export function CompareViewer({
           </div>
         )}
 
-        {/* Single before image (not yet upscaled) */}
+        {/* Single before image (GPU-composited transform for instant zoom/pan) */}
         {beforeSrc && !afterSrc && (
           <div
-            onPointerDown={(e) => {
-              if (canPan || e.button === 1) beginPan(e);
-            }}
             style={{
               position: 'absolute',
               left: '50%',
               top: '50%',
               width: 'max-content',
-              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+              transform: `translate3d(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px), 0) scale(${effectiveZoom})`,
+              transformOrigin: 'center center',
+              willChange: 'transform',
             }}
-            className="flex flex-col items-center gap-1.5 shrink-0"
+            className="flex flex-col items-center shrink-0 pointer-events-none"
           >
             <img
               src={beforeSrc}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
-              }}
               draggable={false}
-              style={{ width: renderBeforeW, height: renderH }}
-              className="block rounded border border-[#312F2B] shadow-2xl pointer-events-none"
+              style={{ width: baseBeforeW, height: baseH }}
+              className="block rounded border border-[#312F2B] shadow-2xl"
             />
             {beforeDim && (
-              <span className="text-[10px] font-mono text-[#A6A29A]">Input · {beforeDim}</span>
+              <span
+                style={{ transform: `scale(${invScale})`, transformOrigin: 'top center' }}
+                className="mt-2 text-[10px] font-mono text-[#A6A29A] whitespace-nowrap"
+              >
+                Input · {beforeDim}
+              </span>
             )}
           </div>
         )}
 
-        {/* Side-by-side mode: identical displayed height, centered, synced zoom/pan */}
+        {/* Side-by-side mode: identical displayed height, centered, synced GPU zoom/pan */}
         {beforeSrc && afterSrc && sideBySide && (
           <div
-            onPointerDown={(e) => {
-              if (canPan || e.button === 1) beginPan(e);
-            }}
             style={{
               position: 'absolute',
               left: '50%',
               top: '50%',
               width: 'max-content',
-              gap: sideGap,
-              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+              gap: screenGap,
+              transform: `translate3d(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px), 0) scale(${effectiveZoom})`,
+              transformOrigin: 'center center',
+              willChange: 'transform',
             }}
-            className={`flex items-start flex-nowrap shrink-0 ${
-              isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : ''
-            }`}
+            className="flex items-start flex-nowrap shrink-0 pointer-events-none"
           >
-            <figure className="flex flex-col items-center shrink-0 gap-1.5 m-0">
-              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
+            <figure className="relative flex flex-col items-center shrink-0 m-0">
+              <div
+                style={{
+                  transform: `translateY(-${Math.round(8 * invScale)}px) scale(${invScale})`,
+                  transformOrigin: 'bottom center',
+                }}
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4] whitespace-nowrap"
+              >
                 <span>Before</span>
                 {beforeDim && <span className="text-[#A6A29A]">{beforeDim}</span>}
               </div>
               <img
                 ref={sbsBeforeRef}
                 src={beforeSrc}
-                onLoad={(e) => {
-                  const img = e.currentTarget;
-                  if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
-                }}
                 draggable={false}
-                style={{ width: renderBeforeW, height: renderH }}
-                className="block rounded border border-[#312F2B] shadow-2xl pointer-events-none"
+                style={{ width: baseBeforeW, height: baseH }}
+                className="block rounded border border-[#312F2B] shadow-2xl"
               />
             </figure>
 
-            <figure className="flex flex-col items-center shrink-0 gap-1.5 m-0">
-              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757]">
+            <figure className="relative flex flex-col items-center shrink-0 m-0">
+              <div
+                style={{
+                  transform: `translateY(-${Math.round(8 * invScale)}px) scale(${invScale})`,
+                  transformOrigin: 'bottom center',
+                }}
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181715]/95 border border-[#D97757]/50 text-[10px] font-mono text-[#D97757] whitespace-nowrap"
+              >
                 <span>After · {scaleLabel}</span>
                 {afterDim && <span className="text-[#A6A29A]">{afterDim}</span>}
               </div>
               <img
                 ref={sbsAfterRef}
                 src={afterSrc}
-                onLoad={(e) => {
-                  const img = e.currentTarget;
-                  if (img.naturalWidth > 0) setAfterNatural({ w: img.naturalWidth, h: img.naturalHeight });
-                }}
                 draggable={false}
-                style={{ width: renderAfterW, height: renderH }}
-                className="block rounded border border-[#D97757]/50 shadow-2xl pointer-events-none"
+                style={{ width: baseAfterW, height: baseH }}
+                className="block rounded border border-[#D97757]/50 shadow-2xl"
               />
             </figure>
           </div>
         )}
 
-        {/* Slider mode: direct pixel sizing, centered, crisp handle */}
+        {/* Slider mode: GPU transform, NO arrows on knob, moves ONLY via center handle */}
         {beforeSrc && afterSrc && !sideBySide && (
           <div
             ref={stageRef}
-            onPointerDown={onStagePointerDown}
             style={{
               position: 'absolute',
               left: '50%',
               top: '50%',
-              width: renderAfterW,
-              height: renderH,
-              transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+              width: baseAfterW,
+              height: baseH,
+              transform: `translate3d(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px), 0) scale(${effectiveZoom})`,
+              transformOrigin: 'center center',
+              willChange: 'transform',
             }}
-            className={`rounded border border-[#312F2B] shadow-2xl shrink-0 ${
-              isPanning ? 'cursor-grabbing' : canPan ? 'cursor-grab' : 'cursor-ew-resize'
-            }`}
+            className="rounded border border-[#312F2B] shadow-2xl shrink-0"
           >
             <img
+              ref={sliderAfterRef}
               src={afterSrc}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth > 0) setAfterNatural({ w: img.naturalWidth, h: img.naturalHeight });
-              }}
               draggable={false}
               className="w-full h-full block rounded pointer-events-none"
             />
             <img
+              ref={sliderBeforeRef}
               src={beforeSrc}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth > 0) setBeforeNatural({ w: img.naturalWidth, h: img.naturalHeight });
-              }}
               draggable={false}
               className="absolute inset-0 w-full h-full block rounded pointer-events-none"
               style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
             />
 
             <div
-              className="absolute top-0 bottom-0 w-0.5 bg-[#D97757] pointer-events-none"
+              className="absolute top-0 bottom-0 bg-[#D97757] pointer-events-none"
               style={{
                 left: `${split}%`,
+                width: `${Math.max(1, 2 * invScale)}px`,
                 transform: 'translateX(-50%)',
                 boxShadow: '0 0 8px rgba(0,0,0,0.65)',
               }}
@@ -624,94 +791,44 @@ export function CompareViewer({
               type="button"
               aria-label="Before and after split slider"
               onPointerDown={onHandlePointerDown}
+              onDoubleClick={(e) => e.stopPropagation()}
               style={{
                 left: `${split}%`,
-                transform: 'translate(-50%, -50%)',
+                transform: `translate(-50%, -50%) scale(${invScale})`,
               }}
-              className="absolute top-1/2 w-8 h-8 rounded-full bg-[#141311]/95 border-2 border-[#D97757] text-[#ECEAE4] shadow-lg flex items-center justify-center cursor-ew-resize hover:bg-[#2C2A26] transition-colors"
-            >
-              <span className="text-[10px] font-mono leading-none tracking-tighter select-none">◀▶</span>
-            </button>
+              className="absolute top-1/2 w-5 h-5 rounded-full bg-[#D97757] border-2 border-[#141311] ring-1 ring-[#ECEAE4]/70 shadow-lg cursor-ew-resize hover:bg-[#E28769] transition-colors"
+            />
           </div>
         )}
 
-        {/* Circular Loupe Magnifier (2x-8x, matching before/after split in Slider & Side-by-side) */}
-        {loupeEnabled && loupePos && beforeSrc && afterSrc && (() => {
-          const lensImgW = renderAfterW * loupeZoom;
-          const lensImgH = renderH * loupeZoom;
-          const imgLeft = LOUPE_RADIUS - loupePos.u * lensImgW;
-          const imgTop = LOUPE_RADIUS - loupePos.v * lensImgH;
-          // In Slider mode align split to the exact main slider position; in Side-by-side center split inside the loupe matching slider ratio
-          const splitX =
-            loupePos.source === 'slider'
-              ? LOUPE_RADIUS + (split / 100 - loupePos.u) * lensImgW
-              : (split / 100) * LOUPE_SIZE;
-          const localSplitPct = Math.max(0, Math.min(100, (splitX / LOUPE_SIZE) * 100));
-          const showSplitLine = localSplitPct > 0 && localSplitPct < 100;
-
-          return (
-            <div
-              data-testid="loupe-lens"
-              className="pointer-events-none absolute z-30 rounded-full overflow-hidden border-2 border-[#D97757] bg-[#141311]"
-              style={{
-                width: LOUPE_SIZE,
-                height: LOUPE_SIZE,
-                left: loupePos.clientX - LOUPE_RADIUS,
-                top: loupePos.clientY - LOUPE_RADIUS,
-                boxShadow: '0 14px 36px rgba(0,0,0,0.75), 0 0 0 1px rgba(20,19,17,0.9)',
-              }}
-            >
-              {/* After layer (base) */}
-              <img
-                src={afterSrc}
-                draggable={false}
-                style={{
-                  position: 'absolute',
-                  width: lensImgW,
-                  height: lensImgH,
-                  maxWidth: 'none',
-                  left: imgLeft,
-                  top: imgTop,
-                }}
-              />
-              {/* Before layer (clipped to slider split position) */}
-              <div
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  clipPath: `inset(0 ${100 - localSplitPct}% 0 0)`,
-                }}
-              >
-                <img
-                  src={beforeSrc}
-                  draggable={false}
-                  style={{
-                    position: 'absolute',
-                    width: lensImgW,
-                    height: lensImgH,
-                    maxWidth: 'none',
-                    left: imgLeft,
-                    top: imgTop,
-                  }}
-                />
-              </div>
-              {showSplitLine && (
-                <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-[#D97757]"
-                  style={{
-                    left: `${localSplitPct}%`,
-                    transform: 'translateX(-50%)',
-                    boxShadow: '0 0 6px rgba(0,0,0,0.8)',
-                  }}
-                />
-              )}
-              <div className="absolute left-1/2 top-1/2 w-1.5 h-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/80 bg-[#D97757]/60" />
-              <div className="absolute bottom-2 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[9px] font-mono text-[#ECEAE4] whitespace-nowrap">
-                {loupeZoom}x · {Math.round(split)}%
-              </div>
-            </div>
-          );
-        })()}
+        {/* Permanently mounted circular canvas loupe (instant <10ms show, zero crosshair!) */}
+        <div
+          ref={loupeElRef}
+          data-testid="loupe-lens"
+          data-loupe-visible="false"
+          className="pointer-events-none absolute top-0 left-0 z-30 rounded-full overflow-hidden border-2 border-[#D97757] bg-[#141311]"
+          style={{
+            width: LOUPE_SIZE,
+            height: LOUPE_SIZE,
+            opacity: 0,
+            visibility: 'hidden',
+            willChange: 'transform',
+            boxShadow: '0 14px 36px rgba(0,0,0,0.75), 0 0 0 1px rgba(20,19,17,0.9)',
+          }}
+        >
+          <canvas
+            ref={loupeCanvasRef}
+            width={LOUPE_SIZE}
+            height={LOUPE_SIZE}
+            className="w-full h-full block"
+          />
+          <div
+            ref={loupeBadgeRef}
+            className="absolute bottom-2 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[9px] font-mono text-[#ECEAE4] whitespace-nowrap"
+          >
+            {loupeZoom}x · {Math.round(split)}%
+          </div>
+        </div>
 
         {/* Corner hint overlays */}
         {beforeSrc && afterSrc && !sideBySide && (
@@ -723,13 +840,13 @@ export function CompareViewer({
               After · {scaleLabel}
             </span>
             <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-              L loupe · ← → split · Shift+← → fast · Double-click Fit/100%{canPan ? ' · Drag to pan' : ''}
+              Z loupe · Drag image to pan · Double-click zoom at cursor
             </span>
           </>
         )}
         {beforeSrc && afterSrc && sideBySide && (
           <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-            L loupe · Synced zoom & pan · Ctrl+Scroll zoom · Double-click Fit/100%{canPan ? ' · Drag to pan' : ''}
+            Z loupe · Synced zoom & pan · Double-click zoom at cursor
           </span>
         )}
       </div>

@@ -365,7 +365,27 @@ export function SettingsModal({
                 <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
                   <input
                     type="checkbox"
-                    checked={settings.overlappedTiling}
+                    checked={settings.qualityMode}
+                    onChange={(e) =>
+                      onSave({
+                        ...settings,
+                        qualityMode: e.target.checked,
+                        ...(e.target.checked
+                          ? { overlappedTiling: true, tileOverlap: 128, tileSize: 128, threads: '1:1:1', tta: true }
+                          : {}),
+                      })
+                    }
+                    className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4] font-medium">
+                    Quality Mode (crop 576, ov 128, t 128, -j 1:1:1, TTA)
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={settings.overlappedTiling || settings.qualityMode}
+                    disabled={settings.qualityMode}
                     onChange={(e) => onSave({ ...settings, overlappedTiling: e.target.checked })}
                     className="accent-[#D97757] w-3.5 h-3.5 rounded"
                   />
@@ -373,15 +393,16 @@ export function SettingsModal({
                     Overlapped tiling (feather-blend seams)
                   </span>
                 </label>
-                {settings.overlappedTiling && (
+                {(settings.overlappedTiling || settings.qualityMode) && (
                   <div className="flex items-center gap-1.5 pl-5">
                     <span className="text-[10px] font-mono text-[#A6A29A]">Overlap:</span>
                     {OVERLAP_PRESETS.map((ov) => (
                       <button
                         key={ov}
+                        disabled={settings.qualityMode}
                         onClick={() => onSave({ ...settings, tileOverlap: clampOverlap(ov) })}
-                        className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                          settings.tileOverlap === ov
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer disabled:opacity-50 ${
+                          (settings.qualityMode ? 128 : settings.tileOverlap) === ov
                             ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
                             : 'bg-[#141311] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
                         }`}
@@ -394,7 +415,19 @@ export function SettingsModal({
                 <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
                   <input
                     type="checkbox"
-                    checked={settings.tta}
+                    checked={settings.shiftedPass}
+                    onChange={(e) => onSave({ ...settings, shiftedPass: e.target.checked })}
+                    className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-[11px] text-[#ECEAE4]">
+                    Shifted Pass 2 (second offset grid blended 50/50)
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={settings.tta || settings.qualityMode}
+                    disabled={settings.qualityMode}
                     onChange={(e) => onSave({ ...settings, tta: e.target.checked })}
                     className="accent-[#D97757] w-3.5 h-3.5 rounded"
                   />
@@ -403,6 +436,30 @@ export function SettingsModal({
                   </span>
                 </label>
               </div>
+
+              {Object.keys(settings.lastTileByGpuModel || {}).length > 0 && (
+                <div className="md:col-span-2 pt-2 border-t border-[#2A2824]/70 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-mono text-[#A6A29A]">Saved tile sizes (per GPU / model)</span>
+                    <button
+                      onClick={() => onSave({ ...settings, lastTileByGpuModel: {} })}
+                      className="text-[10px] font-mono text-[#6E6A63] hover:text-rose-300 cursor-pointer"
+                    >
+                      reset
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(settings.lastTileByGpuModel).map(([k, v]) => (
+                      <span
+                        key={k}
+                        className="px-2 py-0.5 rounded bg-[#141311] border border-[#2A2824] text-[10px] font-mono text-[#6B9E78]"
+                      >
+                        {k} → -t {v}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </section>
 
@@ -510,8 +567,10 @@ export function SettingsModal({
                 <span>Open settings</span>
                 <span className="text-[#ECEAE4]">← / →</span>
                 <span>Nudge slider (Shift=10%)</span>
-                <span className="text-[#ECEAE4]">L</span>
+                <span className="text-[#ECEAE4]">Z</span>
                 <span>Toggle loupe (2x–8x)</span>
+                <span className="text-[#ECEAE4]">Double-click</span>
+                <span>Zoom at cursor / Fit</span>
                 <span className="text-[#ECEAE4]">Esc</span>
                 <span>Close loupe / modal / cancel</span>
               </div>
