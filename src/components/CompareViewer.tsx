@@ -123,6 +123,7 @@ export function CompareViewer({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const singleBeforeRef = useRef<HTMLImageElement>(null);
   const sbsBeforeRef = useRef<HTMLImageElement>(null);
   const sbsAfterRef = useRef<HTMLImageElement>(null);
   const sliderBeforeRef = useRef<HTMLImageElement>(null);
@@ -139,6 +140,12 @@ export function CompareViewer({
   const afterAlphaRef = useRef(false);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const zoomModeRef = useRef(zoomMode);
+  zoomModeRef.current = zoomMode;
+  const panRef = useRef(pan);
+  panRef.current = pan;
 
   // Measure preview viewport
   useEffect(() => {
@@ -245,6 +252,8 @@ export function CompareViewer({
 
   const effectiveZoom = zoomMode === 'fit' ? fitScale : zoomMode === 'actual' ? 1 : zoom;
   const screenGap = 16 / Math.max(0.08, effectiveZoom);
+  const fitScaleRef = useRef(fitScale);
+  fitScaleRef.current = fitScale;
 
   // Instant canvas-based loupe rendering (imperative, zero React re-render per pointermove!)
   const hideLoupe = useCallback(() => {
@@ -261,7 +270,7 @@ export function CompareViewer({
       lastPointerRef.current = { clientX, clientY };
       const el = loupeElRef.current;
       const canvas = loupeCanvasRef.current;
-      if (!el || !canvas || !loupeEnabled || !beforeSrc || !afterSrc) {
+      if (!el || !canvas || !loupeEnabled || !beforeSrc) {
         hideLoupe();
         return;
       }
@@ -272,8 +281,17 @@ export function CompareViewer({
         return;
       }
 
-      let hit: { u: number; v: number; source: 'slider' | 'before' | 'after' } | null = null;
-      if (!sideBySide && stageRef.current) {
+      let hit: { u: number; v: number; source: 'slider' | 'before' | 'after' | 'before-only' } | null = null;
+      if (!afterSrc && singleBeforeRef.current) {
+        const r = singleBeforeRef.current.getBoundingClientRect();
+        if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+          hit = {
+            u: (clientX - r.left) / Math.max(1, r.width),
+            v: (clientY - r.top) / Math.max(1, r.height),
+            source: 'before-only',
+          };
+        }
+      } else if (!sideBySide && stageRef.current) {
         const r = stageRef.current.getBoundingClientRect();
         if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
           hit = {
@@ -320,19 +338,24 @@ export function CompareViewer({
           ? { source: el as DecodedSource, width: el.naturalWidth, height: el.naturalHeight }
           : null;
       const beforeDec =
-        beforeDecodedRef.current || fallbackFromImg(sliderBeforeRef.current) || fallbackFromImg(sbsBeforeRef.current);
-      const afterDec =
-        afterDecodedRef.current || fallbackFromImg(sliderAfterRef.current) || fallbackFromImg(sbsAfterRef.current);
+        beforeDecodedRef.current ||
+        fallbackFromImg(singleBeforeRef.current) ||
+        fallbackFromImg(sliderBeforeRef.current) ||
+        fallbackFromImg(sbsBeforeRef.current);
+      const afterDec = afterSrc
+        ? afterDecodedRef.current || fallbackFromImg(sliderAfterRef.current) || fallbackFromImg(sbsAfterRef.current)
+        : null;
       if (!beforeDec && !afterDec) {
         hideLoupe();
         return;
       }
 
       // Compute visible patch in normalized image space based on current zoom * loupeZoom
-      const screenAfterW = baseAfterW * effectiveZoom;
-      const screenAfterH = baseH * effectiveZoom;
-      const normHalfW = LOUPE_RADIUS / Math.max(1, screenAfterW * loupeZoom);
-      const normHalfH = LOUPE_RADIUS / Math.max(1, screenAfterH * loupeZoom);
+      const activeBaseW = afterSrc ? baseAfterW : baseBeforeW;
+      const screenActiveW = activeBaseW * effectiveZoom;
+      const screenActiveH = baseH * effectiveZoom;
+      const normHalfW = LOUPE_RADIUS / Math.max(1, screenActiveW * loupeZoom);
+      const normHalfH = LOUPE_RADIUS / Math.max(1, screenActiveH * loupeZoom);
 
       const drawLayer = (dec: { source: DecodedSource; width: number; height: number } | null) => {
         if (!dec) return;
@@ -351,30 +374,36 @@ export function CompareViewer({
       ctx.fillStyle = '#141311';
       ctx.fillRect(0, 0, pxSize, pxSize);
 
-      // Draw After across entire circle
-      drawLayer(afterDec);
-
-      // Clip Before side matching exact slider position
-      const splitPx =
-        hit.source === 'slider'
-          ? (LOUPE_RADIUS + (split / 100 - hit.u) * screenAfterW * loupeZoom) * dpr
-          : (split / 100) * pxSize;
-      const clampedSplitPx = Math.max(0, Math.min(pxSize, splitPx));
-
-      if (clampedSplitPx > 0 && beforeDec) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, clampedSplitPx, pxSize);
-        ctx.clip();
+      const beforeOnly = hit.source === 'before-only' || !afterDec;
+      let clampedSplitPx = pxSize;
+      if (beforeOnly) {
         drawLayer(beforeDec);
-        ctx.restore();
-      }
+      } else {
+        // Draw After across entire circle
+        drawLayer(afterDec);
 
-      // Draw crisp vertical terracotta split line only (NO crosshair!)
-      if (clampedSplitPx > 0 && clampedSplitPx < pxSize) {
-        ctx.fillStyle = '#D97757';
-        const lineW = Math.max(2, Math.round(2 * dpr));
-        ctx.fillRect(Math.round(clampedSplitPx - lineW / 2), 0, lineW, pxSize);
+        // Clip Before side matching exact slider position
+        const splitPx =
+          hit.source === 'slider'
+            ? (LOUPE_RADIUS + (split / 100 - hit.u) * screenActiveW * loupeZoom) * dpr
+            : (split / 100) * pxSize;
+        clampedSplitPx = Math.max(0, Math.min(pxSize, splitPx));
+
+        if (clampedSplitPx > 0 && beforeDec) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, clampedSplitPx, pxSize);
+          ctx.clip();
+          drawLayer(beforeDec);
+          ctx.restore();
+        }
+
+        // Draw crisp vertical terracotta split line only (NO crosshair!)
+        if (clampedSplitPx > 0 && clampedSplitPx < pxSize) {
+          ctx.fillStyle = '#D97757';
+          const lineW = Math.max(2, Math.round(2 * dpr));
+          ctx.fillRect(Math.round(clampedSplitPx - lineW / 2), 0, lineW, pxSize);
+        }
       }
 
       const relX = clientX - containerRect.left - LOUPE_RADIUS;
@@ -385,17 +414,17 @@ export function CompareViewer({
       el.setAttribute('data-loupe-visible', 'true');
       const badge = loupeBadgeRef.current;
       if (badge) {
-        badge.textContent = `${loupeZoom}x · ${Math.round(split)}%`;
+        badge.textContent = beforeOnly ? `${loupeZoom}x · Input` : `${loupeZoom}x · ${Math.round(split)}%`;
       }
       const splitRatio = clampedSplitPx / pxSize;
       if (loupeBeforeLblRef.current) {
-        loupeBeforeLblRef.current.style.opacity = splitRatio > 0.12 ? '1' : '0';
+        loupeBeforeLblRef.current.style.opacity = beforeOnly || splitRatio > 0.12 ? '1' : '0';
       }
       if (loupeAfterLblRef.current) {
-        loupeAfterLblRef.current.style.opacity = splitRatio < 0.88 ? '1' : '0';
+        loupeAfterLblRef.current.style.opacity = !beforeOnly && splitRatio < 0.88 ? '1' : '0';
       }
     },
-    [afterSrc, baseAfterW, baseH, beforeSrc, effectiveZoom, hideLoupe, loupeEnabled, loupeZoom, sideBySide, split],
+    [afterSrc, baseAfterW, baseBeforeW, baseH, beforeSrc, effectiveZoom, hideLoupe, loupeEnabled, loupeZoom, sideBySide, split],
   );
 
   // Redraw loupe immediately when toggled via Z, zoom/split changes, or images finish decoding
@@ -424,16 +453,29 @@ export function CompareViewer({
     setPan({ x: 0, y: 0 });
   }, []);
 
-  const zoomBy = useCallback(
-    (factor: number) => {
-      setZoom((prev) => {
-        const base = zoomMode === 'fit' ? fitScale : zoomMode === 'actual' ? 1 : prev;
-        return Math.min(8, Math.max(0.1, Number((base * factor).toFixed(3))));
-      });
-      setZoomMode('custom');
-    },
-    [fitScale, zoomMode],
-  );
+  const zoomBy = useCallback((factor: number, clientX?: number, clientY?: number) => {
+    const z0 = zoomModeRef.current === 'fit' ? fitScaleRef.current : zoomModeRef.current === 'actual' ? 1 : zoomRef.current;
+    const z1 = Math.min(8, Math.max(0.1, Number((z0 * factor).toFixed(3))));
+    if (z1 === z0) return;
+
+    if (clientX != null && clientY != null && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const cx = clientX - (rect.left + rect.width / 2);
+      const cy = clientY - (rect.top + rect.height / 2);
+      const curPan = panRef.current;
+      const nextPan = {
+        x: cx - ((cx - curPan.x) * z1) / z0,
+        y: cy - ((cy - curPan.y) * z1) / z0,
+      };
+      panRef.current = nextPan;
+      setPan(nextPan);
+    }
+
+    zoomRef.current = z1;
+    zoomModeRef.current = 'custom';
+    setZoom(z1);
+    setZoomMode('custom');
+  }, []);
 
   // Double-click zooms in centered on exact cursor position; double-click again returns to Fit
   const handleDoubleClick = useCallback(
@@ -463,7 +505,7 @@ export function CompareViewer({
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (!beforeSrc || !afterSrc) return;
+        if (!beforeSrc) return;
         e.preventDefault();
         setLoupeEnabled((v) => !v);
         return;
@@ -538,13 +580,20 @@ export function CompareViewer({
     setIsDraggingSplit(true);
   };
 
-  const onWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!beforeSrc) return;
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18);
-    }
-  };
+  // Non-passive wheel listener so Ctrl/Cmd+scroll reliably prevents page zoom and zooms at cursor
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!beforeSrc) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18, e.clientX, e.clientY);
+      }
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [beforeSrc, zoomBy]);
 
   const isCompleted = status === 'done' || status === 'skipped';
   const zoomLabel = zoomMode === 'fit' ? `Fit (${Math.round(effectiveZoom * 100)}%)` : `${Math.round(effectiveZoom * 100)}%`;
@@ -607,7 +656,7 @@ export function CompareViewer({
 
         <button
           className={loupeEnabled ? activeBtnCls : btnCls}
-          disabled={!afterSrc}
+          disabled={!beforeSrc}
           onClick={() => setLoupeEnabled((v) => !v)}
           title="Toggle circular loupe magnifier (Z to toggle, Esc to close)"
         >
@@ -651,7 +700,6 @@ export function CompareViewer({
 
       <div
         ref={containerRef}
-        onWheel={onWheel}
         onPointerDown={beginPan}
         onPointerMove={(e) => drawLoupeAt(e.clientX, e.clientY)}
         onPointerLeave={hideLoupe}
@@ -684,6 +732,7 @@ export function CompareViewer({
             className="flex flex-col items-center shrink-0 pointer-events-none"
           >
             <img
+              ref={singleBeforeRef}
               src={beforeSrc}
               draggable={false}
               style={{ width: baseBeforeW, height: baseH }}
@@ -852,6 +901,11 @@ export function CompareViewer({
         </div>
 
         {/* Corner hint overlays */}
+        {beforeSrc && !afterSrc && (
+          <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
+            Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
+          </span>
+        )}
         {beforeSrc && afterSrc && !sideBySide && (
           <>
             <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
@@ -861,7 +915,7 @@ export function CompareViewer({
               After · {scaleLabel}
             </span>
             <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-              Z loupe · Drag image to pan · Double-click zoom at cursor
+              Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
             </span>
           </>
         )}
