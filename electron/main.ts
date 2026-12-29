@@ -916,6 +916,8 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('queue:cancel', () => {
     cancelledAll = true;
+    onnxDownloadAbort?.abort();
+    faceDownloadAbort?.abort();
     current?.kill();
     if (currentWorker) void currentWorker.terminate();
     return true;
@@ -923,6 +925,8 @@ app.whenReady().then(() => {
   ipcMain.handle('job:cancel', (_e, jobId: string) => {
     cancelledJobIds.add(jobId);
     if (currentJobId === jobId) {
+      onnxDownloadAbort?.abort();
+      faceDownloadAbort?.abort();
       if (current) current.kill();
       if (currentWorker) void currentWorker.terminate();
     } else {
