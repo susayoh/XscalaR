@@ -7,7 +7,6 @@ import * as zlib from 'zlib';
 import {
   auditTileSharpness,
   buildArgs,
-  clampOverlap,
   computePixelStats,
   computeShiftedTileGrid,
   computeTileGrid,
@@ -23,6 +22,7 @@ import {
   parseProgress,
   PixelStats,
   QUALITY_MODE_PRESET,
+  resolveCropSizeForTile,
   resolveEffectiveTileSize,
   Settings,
   TileAuditMetric,
@@ -567,11 +567,12 @@ export async function upscaleWithOverlappedTiles(
     throw new Error(`Unable to decode input image for overlapped tiling: ${inputPath}`);
   }
   const { width: inW, height: inH } = srcImg.getSize();
-  const effectiveOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : clampOverlap(settings.tileOverlap);
-  const cropSize = QUALITY_MODE_PRESET.cropSize; // 576px
   const effectiveThreads = settings.qualityMode ? QUALITY_MODE_PRESET.threads : normalizeThreads(settings.threads);
   const effectiveTta = settings.qualityMode ? QUALITY_MODE_PRESET.tta : settings.tta;
   let activeTileSize = resolveEffectiveTileSize(settings, options?.knownGpuName);
+  const requestedOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : settings.tileOverlap;
+  // CRITICAL: cropSize <= exeTileSize guarantees realesrgan-ncnn-vulkan NEVER performs un-feathered internal sub-tiling!
+  const { cropSize, overlap: effectiveOverlap } = resolveCropSizeForTile(activeTileSize, requestedOverlap);
 
   const tiles = computeTileGrid(inW, inH, cropSize, effectiveOverlap);
   const inputStats = getImagePixelStats(inputPath);
@@ -583,11 +584,12 @@ export async function upscaleWithOverlappedTiles(
   };
 
   if (tiles.length <= 1) {
+    const singleTile = Math.max(activeTileSize > 0 ? activeTileSize : 256, Math.max(inW, inH));
     const res = await runEngineWithRetry(
       inputPath,
       outputPngPath,
       runSettings,
-      { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
+      { scale: engineScale, format: 'png', tileSize: Math.min(256, singleTile), threads: effectiveThreads, tta: effectiveTta },
       cb,
       inputStats,
       { width: inW * engineScale, height: inH * engineScale },
@@ -618,6 +620,9 @@ export async function upscaleWithOverlappedTiles(
     ? options!.resumeDir!
     : fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-tiles-'));
 
+  const batchInDir = path.join(tmpDir, 'batch-in');
+  const batchOutDir = path.join(tmpDir, 'batch-out');
+
   const recentLogs: string[] = [];
   const log = (line: string) => {
     recentLogs.push(line);
@@ -634,7 +639,7 @@ export async function upscaleWithOverlappedTiles(
     model: settings.model,
     threads: effectiveThreads,
     tta: effectiveTta,
-    tileSize: activeTileSize,
+    tileSize: cropSize,
     tiles,
     completedTiles: [],
     failedTileIndex: null,
@@ -652,83 +657,193 @@ export async function upscaleWithOverlappedTiles(
   const totalWorkUnits = tiles.length + shiftedTiles.length;
 
   log(
-    `${resuming ? 'Resuming' : 'Overlapped tiling'}: ${inW}×${inH} → ${tiles.length} tiles` +
+    `${resuming ? 'Resuming' : 'Zero-internal-tiling mode'}: ${inW}×${inH} → ${tiles.length} tiles` +
       `${shiftedTiles.length ? ` + ${shiftedTiles.length} shifted pass` : ''} ` +
-      `(crop=${cropSize}, overlap=${effectiveOverlap}px, tile=${activeTileSize}, threads=${effectiveThreads}` +
+      `(crop=tile=${cropSize}, overlap=${effectiveOverlap}px, threads=${effectiveThreads}` +
       `${effectiveTta ? ', TTA' : ''}${settings.qualityMode ? ', Quality Mode' : ''})`,
   );
 
   const tilePaths: string[] = tiles.map((_t, idx) => path.join(tmpDir, `out-${idx}.png`));
 
-  try {
-    // Pass 1: run & strictly verify every tile before advancing
-    for (let i = 0; i < tiles.length; i++) {
-      if (cb.isCancelled()) throw new Error('cancelled');
-      const tile = tiles[i];
-      const tileIn = path.join(tmpDir, `in-${i}.png`);
-      const tileOut = tilePaths[i];
-      const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
-      const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
-      const tileInStats = computePixelStats(cropped.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
+  const runBatchForTiles = async (
+    targetTiles: TileSpec[],
+    targetOutPaths: string[],
+    prefix: string,
+    progressOffset: number,
+    allowResume: boolean,
+  ) => {
+    fs.rmSync(batchInDir, { recursive: true, force: true });
+    fs.rmSync(batchOutDir, { recursive: true, force: true });
+    fs.mkdirSync(batchInDir, { recursive: true });
+    fs.mkdirSync(batchOutDir, { recursive: true });
 
-      // Reuse already-verified tiles when resuming
-      if (resuming && fs.existsSync(tileOut)) {
+    const pendingIndices: number[] = [];
+    const tileInStatsMap = new Map<number, PixelStats>();
+
+    for (let i = 0; i < targetTiles.length; i++) {
+      const tile = targetTiles[i];
+      const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+      const stats = computePixelStats(cropped.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
+      tileInStatsMap.set(i, stats);
+      const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
+
+      if (allowResume && fs.existsSync(targetOutPaths[i])) {
         try {
-          validateImageFile(tileOut, tileInStats, expected);
-          manifest.completedTiles.push(i);
-          log(`RESUMED verified tile #${i + 1}/${tiles.length} (${expected.width}×${expected.height})`);
-          cb.onProgress(Math.min(92, ((i + 1) / totalWorkUnits) * 92));
+          validateImageFile(targetOutPaths[i], stats, expected);
+          if (prefix === 't') manifest.completedTiles.push(i);
           continue;
-        } catch (err) {
-          log(`Cached tile #${i + 1} failed verification (${err instanceof Error ? err.message : err}) — re-running`);
-          fs.rmSync(tileOut, { force: true });
+        } catch {
+          fs.rmSync(targetOutPaths[i], { force: true });
         }
       }
 
-      fs.writeFileSync(tileIn, cropped.toPNG());
+      const name = `${prefix}-${String(i).padStart(4, '0')}.png`;
+      fs.writeFileSync(path.join(batchInDir, name), cropped.toPNG());
+      pendingIndices.push(i);
+    }
+
+    const doneBefore = targetTiles.length - pendingIndices.length;
+    if (doneBefore > 0) {
+      log(`RESUMED ${doneBefore}/${targetTiles.length} already-verified tile(s)`);
+    }
+
+    // Run in chunks of 16 un-split tiles so the model stays resident in VRAM without leaking/OOMing across huge batches
+    const CHUNK_SIZE = 16;
+    let completedSoFar = doneBefore;
+
+    for (let chunkStart = 0; chunkStart < pendingIndices.length; chunkStart += CHUNK_SIZE) {
+      if (cb.isCancelled()) throw new Error('cancelled');
+      const chunkIndices = pendingIndices.slice(chunkStart, chunkStart + CHUNK_SIZE);
+      fs.rmSync(batchInDir, { recursive: true, force: true });
+      fs.rmSync(batchOutDir, { recursive: true, force: true });
+      fs.mkdirSync(batchInDir, { recursive: true });
+      fs.mkdirSync(batchOutDir, { recursive: true });
+
+      for (const i of chunkIndices) {
+        const tile = targetTiles[i];
+        const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+        const name = `${prefix}-${String(i).padStart(4, '0')}.png`;
+        fs.writeFileSync(path.join(batchInDir, name), cropped.toPNG());
+      }
+
+      const batchArgs = buildArgs(
+        { input: batchInDir, output: batchOutDir },
+        runSettings,
+        { scale: engineScale, format: 'png', tileSize: cropSize, threads: effectiveThreads },
+      );
+      log(`BATCH ${Math.floor(chunkStart / CHUNK_SIZE) + 1}/${Math.ceil(pendingIndices.length / CHUNK_SIZE)} (${chunkIndices.length} tiles): $ ${settings.exePath} ${batchArgs.join(' ')}`);
+
+      const pollTimer = setInterval(() => {
+        try {
+          const produced = fs.readdirSync(batchOutDir).filter((f) => f.endsWith('.png')).length;
+          const overall = ((progressOffset + completedSoFar + produced) / totalWorkUnits) * 92;
+          cb.onProgress(Math.min(92, overall));
+        } catch {
+          // ignore transient fs errors
+        }
+      }, 300);
+
+      let batchErr: unknown = null;
       try {
-        const res = await runEngineWithRetry(
-          tileIn,
-          tileOut,
-          runSettings,
-          { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
-          {
-            ...cb,
-            onLog: (line) => {
-              if (i === 0 || !/^\[0\s/.test(line)) log(line);
-              else if (!detectedGpu) detectedGpu = parseGpuName(line);
-            },
-            onProgress: (pct) => {
-              const overall = ((i + pct / 100) / totalWorkUnits) * 92;
-              cb.onProgress(Math.min(92, overall));
-            },
+        const { gpuName } = await runEngineOnce(settings.exePath, batchArgs, {
+          ...cb,
+          onLog: (line) => {
+            if (!detectedGpu) detectedGpu = parseGpuName(line);
+            if (chunkStart === 0 || !/^\[0\s/.test(line)) log(line);
           },
-          tileInStats,
-          expected,
-        );
-        activeTileSize = res.usedTileSize;
-        totalRetries += res.retries;
-        if (res.gpuName) detectedGpu = res.gpuName;
-        manifest.tileSize = activeTileSize;
-        manifest.completedTiles.push(i);
-        manifest.failedTileIndex = null;
-        manifest.failedReason = null;
-        manifest.recentLogs = recentLogs.slice();
-        saveManifest(tmpDir, manifest);
+          onProgress: () => {
+            // Directory mode emits 0-100% per file; pollTimer reports true chunk progress
+          },
+        });
+        if (gpuName) detectedGpu = gpuName;
       } catch (err) {
         if (cb.isCancelled()) throw err;
-        const msg = err instanceof Error ? err.message : String(err);
-        manifest.failedTileIndex = i;
-        manifest.failedReason = msg;
-        manifest.recentLogs = recentLogs.slice();
-        saveManifest(tmpDir, manifest);
-        log(`ABORT STITCH: tile #${i + 1}/${tiles.length} failed (${msg}). Preserved temp dir: ${tmpDir}`);
-        throw new TileFailureError(`Tile ${i + 1}/${tiles.length} failed: ${msg}`, tmpDir, i);
+        batchErr = err;
+        log(`Batch chunk error (${err instanceof Error ? err.message : err}) — verifying every tile and retrying failures individually`);
       } finally {
-        fs.rmSync(tileIn, { force: true });
+        clearInterval(pollTimer);
       }
-      cb.onProgress(Math.min(92, ((i + 1) / totalWorkUnits) * 92));
+
+      for (const i of chunkIndices) {
+        if (cb.isCancelled()) throw new Error('cancelled');
+        const tile = targetTiles[i];
+        const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
+        const name = `${prefix}-${String(i).padStart(4, '0')}.png`;
+        const producedPath = path.join(batchOutDir, name);
+        const destPath = targetOutPaths[i];
+        const tileInStats = tileInStatsMap.get(i);
+
+        let verified = false;
+        if (!batchErr && fs.existsSync(producedPath)) {
+          try {
+            validateImageFile(producedPath, tileInStats, expected);
+            fs.renameSync(producedPath, destPath);
+            verified = true;
+          } catch (vErr) {
+            log(`Tile #${i + 1} failed verification (${vErr instanceof Error ? vErr.message : vErr}) — retrying individually`);
+            fs.rmSync(producedPath, { force: true });
+          }
+        }
+
+        if (!verified) {
+          const singleIn = path.join(tmpDir, `retry-in-${i}.png`);
+          const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+          fs.writeFileSync(singleIn, cropped.toPNG());
+          try {
+            const retryStartTile = batchErr ? (nextFallbackTileSize(cropSize) ?? 128) : cropSize;
+            const res = await runEngineWithRetry(
+              singleIn,
+              destPath,
+              runSettings,
+              { scale: engineScale, format: 'png', tileSize: retryStartTile, threads: effectiveThreads, tta: effectiveTta },
+              {
+                ...cb,
+                onLog: (line) => {
+                  if (!/^\[0\s/.test(line)) log(line);
+                },
+              },
+              tileInStats,
+              expected,
+            );
+            activeTileSize = Math.min(activeTileSize || cropSize, res.usedTileSize);
+            totalRetries += res.retries + 1;
+            if (res.gpuName) detectedGpu = res.gpuName;
+          } catch (retryErr) {
+            if (cb.isCancelled()) throw retryErr;
+            const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (prefix === 't') {
+              manifest.failedTileIndex = i;
+              manifest.failedReason = msg;
+              manifest.recentLogs = recentLogs.slice();
+              saveManifest(tmpDir, manifest);
+            }
+            log(`ABORT STITCH: tile #${i + 1}/${targetTiles.length} failed (${msg}). Preserved temp dir: ${tmpDir}`);
+            throw new TileFailureError(`Tile ${i + 1}/${targetTiles.length} failed: ${msg}`, tmpDir, i);
+          } finally {
+            fs.rmSync(singleIn, { force: true });
+          }
+        }
+
+        completedSoFar++;
+        if (prefix === 't') {
+          manifest.completedTiles.push(i);
+          manifest.failedTileIndex = null;
+          manifest.failedReason = null;
+          manifest.recentLogs = recentLogs.slice();
+          saveManifest(tmpDir, manifest);
+        }
+      }
+
+      fs.rmSync(batchInDir, { recursive: true, force: true });
+      fs.rmSync(batchOutDir, { recursive: true, force: true });
+      cb.onProgress(Math.min(92, ((progressOffset + completedSoFar) / totalWorkUnits) * 92));
     }
+    cb.onProgress(Math.min(92, ((progressOffset + targetTiles.length) / totalWorkUnits) * 92));
+  };
+
+  try {
+    // Pass 1: batch un-split tiles (model stays loaded in VRAM!), strict per-tile verify + retry
+    await runBatchForTiles(tiles, tilePaths, 't', 0, resuming);
 
     // Stitch Pass 1 & run post-stitch sharpness (Laplacian variance) + overlap disagreement audit
     let stitchedBgra = Buffer.alloc(outW * outH * 4);
@@ -741,24 +856,25 @@ export async function upscaleWithOverlappedTiles(
         if (cb.isCancelled()) throw new Error('cancelled');
         flaggedTiles.push(flag.index);
         const tile = tiles[flag.index];
-        // Rerun with shifted +32px padded context crop and TTA (-x) enabled
-        const pad = 32;
-        const px = Math.max(0, tile.x - pad);
-        const py = Math.max(0, tile.y - pad);
-        const pw = Math.min(inW - px, tile.x + tile.width + pad - px);
-        const ph = Math.min(inH - py, tile.y + tile.height + pad - py);
+        // Rerun with shifted +32px padded context crop (kept <= 256 if possible) and TTA (-x) enabled
+        const pad = Math.min(32, Math.floor((256 - Math.max(tile.width, tile.height)) / 2));
+        const safePad = Math.max(0, pad);
+        const px = Math.max(0, tile.x - safePad);
+        const py = Math.max(0, tile.y - safePad);
+        const pw = Math.min(inW - px, tile.x + tile.width + safePad - px);
+        const ph = Math.min(inH - py, tile.y + tile.height + safePad - py);
         const rerunIn = path.join(tmpDir, `rerun-in-${flag.index}.png`);
         const rerunOut = path.join(tmpDir, `rerun-out-${flag.index}.png`);
         const paddedCrop = srcImg.crop({ x: px, y: py, width: pw, height: ph });
         fs.writeFileSync(rerunIn, paddedCrop.toPNG());
         const rerunInStats = computePixelStats(paddedCrop.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
         try {
-          log(`Re-running flagged tile #${flag.index + 1} with shifted padded crop (${pw}×${ph}) and TTA (-x)…`);
+          log(`Re-running flagged tile #${flag.index + 1} (${pw}×${ph}) with TTA (-x)…`);
           const res = await runEngineWithRetry(
             rerunIn,
             rerunOut,
             runSettings,
-            { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: true },
+            { scale: engineScale, format: 'png', tileSize: Math.min(256, Math.max(pw, ph)), threads: effectiveThreads, tta: true },
             { ...cb, onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); } },
             rerunInStats,
             { width: pw * engineScale, height: ph * engineScale },
@@ -797,45 +913,12 @@ export async function upscaleWithOverlappedTiles(
 
     // Optional second shifted-grid pass blended 50/50 over interiors
     if (shiftedTiles.length > 0) {
-      log(`Running shifted Pass 2 (${shiftedTiles.length} tiles) for seam-free blending…`);
-      const shiftedPaths: string[] = [];
-      for (let i = 0; i < shiftedTiles.length; i++) {
-        if (cb.isCancelled()) throw new Error('cancelled');
-        const tile = shiftedTiles[i];
-        const tileIn = path.join(tmpDir, `s-in-${i}.png`);
-        const tileOut = path.join(tmpDir, `s-out-${i}.png`);
-        shiftedPaths.push(tileOut);
-        const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
-        const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
-        const tileInStats = computePixelStats(cropped.resize({ width: 64, height: 64, quality: 'good' }).toBitmap(), 'bgra');
-        fs.writeFileSync(tileIn, cropped.toPNG());
-        try {
-          const res = await runEngineWithRetry(
-            tileIn,
-            tileOut,
-            runSettings,
-            { scale: engineScale, format: 'png', tileSize: activeTileSize, threads: effectiveThreads, tta: effectiveTta },
-            {
-              ...cb,
-              onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); },
-              onProgress: (pct) => {
-                const overall = ((tiles.length + i + pct / 100) / totalWorkUnits) * 92;
-                cb.onProgress(Math.min(92, overall));
-              },
-            },
-            tileInStats,
-            expected,
-          );
-          activeTileSize = res.usedTileSize;
-          totalRetries += res.retries;
-        } finally {
-          fs.rmSync(tileIn, { force: true });
-        }
-      }
+      log(`Running shifted Pass 2 (${shiftedTiles.length} tiles, un-split batch)…`);
+      const shiftedPaths = shiftedTiles.map((_t, idx) => path.join(tmpDir, `s-out-${idx}.png`));
+      await runBatchForTiles(shiftedTiles, shiftedPaths, 's', tiles.length, false);
       stitchPassTiles(shiftedTiles, shiftedPaths, outW, outH, engineScale, srcImg, stitchedBgra, 'shifted-half');
     }
 
-    // Final sanity check on the stitched buffer
     const finalStats = computePixelStats(stitchedBgra, 'bgra');
     const finalIssue = validateOutputStats(finalStats, inputStats);
     if (finalIssue) {
@@ -852,7 +935,7 @@ export async function upscaleWithOverlappedTiles(
         usedTiling: true,
         tileCount: tiles.length,
         shiftedTileCount: shiftedTiles.length,
-        usedTileSize: activeTileSize,
+        usedTileSize: cropSize,
         retries: totalRetries,
         outputWidth: half.width,
         outputHeight: half.height,
@@ -874,7 +957,7 @@ export async function upscaleWithOverlappedTiles(
       usedTiling: true,
       tileCount: tiles.length,
       shiftedTileCount: shiftedTiles.length,
-      usedTileSize: activeTileSize,
+      usedTileSize: cropSize,
       retries: totalRetries,
       outputWidth: outW,
       outputHeight: outH,
@@ -886,7 +969,6 @@ export async function upscaleWithOverlappedTiles(
       auditMetrics: audit.metrics,
     };
   } finally {
-    // Only clean up temp tile folder when run succeeded (preserve on failure for Resume!)
     if (succeeded) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

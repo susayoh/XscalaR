@@ -1,4 +1,4 @@
-export const MODELS = ['realesrgan-x4plus', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
+export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
 export type Model = (typeof MODELS)[number];
 export type Format = 'png' | 'jpg' | 'webp';
 export type Density = 'comfortable' | 'compact';
@@ -16,9 +16,9 @@ export const OVERLAP_PRESETS = [64, 96, 128] as const;
 export const THREAD_PRESETS = ['1:1:1', '1:2:2', '2:2:2', '4:4:4'] as const;
 
 export const QUALITY_MODE_PRESET = {
-  cropSize: 576,
-  tileOverlap: 128,
-  tileSize: 128,
+  cropSize: 256,
+  tileOverlap: 64,
+  tileSize: 256,
   threads: '1:1:1',
   tta: true,
 } as const;
@@ -50,7 +50,7 @@ export const DEFAULT_SETTINGS: Settings = {
   scale: 4,
   format: 'png',
   outputDir: '',
-  tileSize: 128,
+  tileSize: 256,
   nameTemplate: DEFAULT_NAME_TEMPLATE,
   skipExisting: false,
   density: 'comfortable',
@@ -59,7 +59,7 @@ export const DEFAULT_SETTINGS: Settings = {
   tta: false,
   threads: '1:1:1',
   overlappedTiling: true,
-  tileOverlap: 96,
+  tileOverlap: 64,
   qualityMode: false,
   shiftedPass: false,
   lastTileByGpuModel: {},
@@ -94,7 +94,15 @@ export function normalizeThreads(threads?: string): string {
 
 export function clampOverlap(overlap: number): number {
   if (!Number.isFinite(overlap)) return DEFAULT_SETTINGS.tileOverlap;
-  return Math.max(64, Math.min(128, Math.round(overlap)));
+  return Math.max(32, Math.min(128, Math.round(overlap)));
+}
+
+/** Keeps crop size <= tile size so realesrgan-ncnn-vulkan never performs un-feathered internal sub-tiling. */
+export function resolveCropSizeForTile(tileSize: number, requestedOverlap: number): { cropSize: number; overlap: number } {
+  const safeTile = tileSize > 0 ? Math.min(256, Math.max(64, Math.round(tileSize))) : 256;
+  const maxOverlap = Math.max(32, Math.floor(safeTile / 2));
+  const overlap = Math.min(clampOverlap(requestedOverlap), maxOverlap);
+  return { cropSize: safeTile, overlap };
 }
 
 export interface TileSpec {
@@ -118,8 +126,9 @@ export function computeTileGrid(
 ): TileSpec[] {
   const safeW = Math.max(1, Math.round(imgWidth));
   const safeH = Math.max(1, Math.round(imgHeight));
-  const safeOverlap = clampOverlap(overlap);
-  const safeCrop = Math.max(safeOverlap + 64, Math.round(cropSize));
+  const rawCrop = Math.max(64, Math.round(cropSize));
+  const safeOverlap = Math.min(clampOverlap(overlap), Math.max(32, Math.floor(rawCrop / 2)));
+  const safeCrop = rawCrop;
 
   if (safeW <= safeCrop && safeH <= safeCrop) {
     return [
@@ -192,19 +201,20 @@ export function computeShiftedTileGrid(
 ): TileSpec[] {
   const safeW = Math.max(1, Math.round(imgWidth));
   const safeH = Math.max(1, Math.round(imgHeight));
-  const safeOverlap = clampOverlap(overlap);
-  const safeCrop = Math.max(safeOverlap + 64, Math.round(cropSize));
+  const rawCrop = Math.max(64, Math.round(cropSize));
+  const safeOverlap = Math.min(clampOverlap(overlap), Math.max(32, Math.floor(rawCrop / 2)));
+  const safeCrop = rawCrop;
   if (safeW <= safeCrop && safeH <= safeCrop) {
     return computeTileGrid(safeW, safeH, safeCrop, safeOverlap);
   }
 
-  const stride = safeCrop - safeOverlap;
+  const stride = Math.max(32, safeCrop - safeOverlap);
   const buildShiftedStarts = (total: number): number[] => {
     if (total <= safeCrop) return [0];
     const starts = [0];
-    let pos = Math.max(64, Math.floor(stride / 2));
+    let pos = Math.max(32, Math.floor(stride / 2));
     while (pos + safeCrop < total) {
-      if (pos - starts[starts.length - 1] >= 64) starts.push(pos);
+      if (pos - starts[starts.length - 1] >= 32) starts.push(pos);
       pos += stride;
     }
     const last = Math.max(0, total - safeCrop);

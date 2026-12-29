@@ -30,6 +30,7 @@ import {
   parseProgress,
   removeCompleted,
   reorderItems,
+  resolveCropSizeForTile,
   resolveEffectiveTileSize,
   validateOutputStats,
 } from '../src/lib/engine';
@@ -234,6 +235,12 @@ describe('engine', () => {
     expect(laplacianVariance(sharp, 16, 16, 'rgba')).toBeGreaterThan(10000);
     expect(meanAbsLumaDiff(flat, flat, 'rgba')).toBe(0);
     expect(meanAbsLumaDiff(flat, sharp, 'rgba')).toBeGreaterThan(100);
+
+    // Zero-internal-tiling crop clamping keeps cropSize <= exeTileSize
+    expect(resolveCropSizeForTile(256, 64)).toEqual({ cropSize: 256, overlap: 64 });
+    expect(resolveCropSizeForTile(256, 128)).toEqual({ cropSize: 256, overlap: 128 });
+    expect(resolveCropSizeForTile(128, 128)).toEqual({ cropSize: 128, overlap: 64 });
+    expect(resolveCropSizeForTile(0, 64)).toEqual({ cropSize: 256, overlap: 64 });
 
     // Audit flags blurry tile and high overlap disagreement
     const flags = auditTileSharpness([
