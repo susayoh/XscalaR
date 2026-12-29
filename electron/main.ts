@@ -1,46 +1,118 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
-import { execFile, ChildProcess } from 'child_process';
+import { ChildProcess, execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildArgs, DEFAULT_SETTINGS, isImagePath, Job, Settings } from '../src/lib/engine';
+import {
+  buildArgs,
+  DEFAULT_SETTINGS,
+  estimateEtaSeconds,
+  HistoryEntry,
+  isImagePath,
+  isProgressOnlyLine,
+  Job,
+  normalizeRestoredJobs,
+  parseProgress,
+  Settings,
+} from '../src/lib/engine';
+import { detectEngine, downloadEngine } from './engine-manager';
 
 let win: BrowserWindow | null = null;
 let current: ChildProcess | null = null;
-let cancelled = false;
+let currentJobId: string | null = null;
+let cancelledAll = false;
+const cancelledJobIds = new Set<string>();
+let downloadAbort: AbortController | null = null;
+
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const historyFile = () => path.join(app.getPath('userData'), 'history.json');
+const queueFile = () => path.join(app.getPath('userData'), 'queue.json');
+const engineDir = () => path.join(app.getPath('userData'), 'engine');
 
-function readJson<T>(file: string, fallback: T): T {
-  try { return { ...fallback, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { return fallback; }
+function readObjectJson<T extends object>(file: string, fallback: T): T {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...fallback, ...parsed };
+    }
+  } catch {
+    // ignore missing or corrupt file
+  }
+  return { ...fallback };
 }
-function writeJson(file: string, data: unknown) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(data, null, 2)); }
-function send(channel: string, payload: unknown) { win?.webContents.send(channel, payload); }
+
+function readArrayJson<T>(file: string): T[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeJson(file: string, data: unknown) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function send(channel: string, payload: unknown) {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send(channel, payload);
+  }
+}
 
 function imageSize(buf: Buffer): { width: number; height: number } | null {
-  if (buf.length > 24 && buf.toString('ascii', 1, 4) === 'PNG') return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-  if (buf[0] === 0xff && buf[1] === 0xd8) {
+  if (buf.length > 24 && buf.toString('ascii', 1, 4) === 'PNG') {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
     let o = 2;
-    while (o + 9 < buf.length) {
+    while (o + 4 < buf.length) {
       if (buf[o] !== 0xff) break;
-      const marker = buf[o + 1]; const len = buf.readUInt16BE(o + 2);
-      if (marker >= 0xc0 && marker <= 0xc3) return { height: buf.readUInt16BE(o + 5), width: buf.readUInt16BE(o + 7) };
+      const marker = buf[o + 1];
+      if (marker === 0xff) {
+        o += 1;
+        continue;
+      }
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        o += 2;
+        continue;
+      }
+      const len = buf.readUInt16BE(o + 2);
+      if (len < 2 || o + 2 + len > buf.length) break;
+      if (marker >= 0xc0 && marker <= 0xc3 && o + 9 <= buf.length) {
+        return { height: buf.readUInt16BE(o + 5), width: buf.readUInt16BE(o + 7) };
+      }
       o += 2 + len;
     }
   }
-  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
-    if (buf.toString('ascii', 12, 16) === 'VP8X') return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
-    if (buf.toString('ascii', 12, 16) === 'VP8L') { const b = buf.readUInt32LE(21); return { width: 1 + (b & 0x3fff), height: 1 + ((b >> 14) & 0x3fff) }; }
+  if (buf.length > 30 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X') return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    if (chunk === 'VP8L') {
+      const b = buf.readUInt32LE(21);
+      return { width: 1 + (b & 0x3fff), height: 1 + ((b >> 14) & 0x3fff) };
+    }
+    if (chunk === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
   }
   return null;
 }
+
 function statImage(p: string) {
   try {
-    const st = fs.statSync(p); const fd = fs.openSync(p, 'r'); const buf = Buffer.alloc(65536);
-    fs.readSync(fd, buf, 0, buf.length, 0); fs.closeSync(fd);
-    const dim = imageSize(buf);
+    const st = fs.statSync(p);
+    const fd = fs.openSync(p, 'r');
+    const buf = Buffer.alloc(65536);
+    const read = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const dim = imageSize(buf.subarray(0, read));
     return { path: p, bytes: st.size, width: dim?.width, height: dim?.height };
-  } catch { return { path: p }; }
+  } catch {
+    return { path: p };
+  }
 }
+
 function expandPaths(paths: string[]): string[] {
   const out: string[] = [];
   for (const p of paths) {
@@ -48,61 +120,258 @@ function expandPaths(paths: string[]): string[] {
       if (fs.statSync(p).isDirectory()) {
         for (const e of fs.readdirSync(p, { withFileTypes: true })) {
           const full = path.join(p, e.name);
-          if (e.isDirectory()) out.push(...expandPaths([full])); else if (isImagePath(full)) out.push(full);
+          if (e.isDirectory()) out.push(...expandPaths([full]));
+          else if (isImagePath(full)) out.push(full);
         }
-      } else if (isImagePath(p)) out.push(p);
-    } catch { /* skip unreadable */ }
+      } else if (isImagePath(p)) {
+        out.push(p);
+      }
+    } catch {
+      // skip unreadable
+    }
   }
   return out;
 }
 
+function loadSettingsWithAutoDetect(): Settings {
+  const settings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+  const exeMissing = !settings.exePath || !fs.existsSync(settings.exePath);
+  if (exeMissing) {
+    const detected = detectEngine(app.getPath('userData'), app.getAppPath());
+    if (detected.found) {
+      settings.exePath = detected.found;
+      writeJson(settingsFile(), settings);
+    }
+  }
+  return settings;
+}
+
 async function runQueue(jobs: Job[], settings: Settings) {
-  cancelled = false;
+  cancelledAll = false;
+  cancelledJobIds.clear();
+
   for (const job of jobs) {
-    if (cancelled) { send('job-status', { id: job.id, status: 'cancelled' }); continue; }
-    send('job-status', { id: job.id, status: 'running' });
+    if (cancelledAll || cancelledJobIds.has(job.id)) {
+      send('job-status', { id: job.id, status: 'cancelled', progress: undefined, etaSeconds: undefined });
+      continue;
+    }
+
+    if (settings.skipExisting && fs.existsSync(job.output)) {
+      const outputStat = statImage(job.output);
+      send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
+      send('log', `SKIP (exists): ${job.output}`);
+      continue;
+    }
+
+    currentJobId = job.id;
+    const startedAt = Date.now();
+    let lastProgressEmit = 0;
+    let lastProgressVal = -1;
+    let stderrRemainder = '';
+    let stdoutRemainder = '';
+
+    send('job-status', { id: job.id, status: 'running', progress: 0, etaSeconds: undefined });
     send('log', `$ ${settings.exePath} ${buildArgs(job, settings).join(' ')}`);
+
+    const handleOutputChunk = (raw: string, isStderr: boolean) => {
+      const prev = isStderr ? stderrRemainder : stdoutRemainder;
+      const combined = prev + raw;
+      const parts = combined.split(/\r\n|\n|\r/);
+      const tail = parts.pop() ?? '';
+      if (isStderr) stderrRemainder = tail;
+      else stdoutRemainder = tail;
+
+      for (const piece of parts) {
+        const pct = parseProgress(piece);
+        if (pct !== null) {
+          const now = Date.now();
+          if (pct === 100 || Math.floor(pct) !== Math.floor(lastProgressVal) || now - lastProgressEmit >= 120) {
+            lastProgressVal = pct;
+            lastProgressEmit = now;
+            const elapsedMs = now - startedAt;
+            const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
+            send('job-status', { id: job.id, status: 'running', progress: pct, etaSeconds, elapsedMs });
+          }
+        }
+        if (!isProgressOnlyLine(piece)) {
+          send('log', piece.trimEnd());
+        }
+      }
+
+      if (tail) {
+        const tailPct = parseProgress(tail);
+        if (tailPct !== null) {
+          const now = Date.now();
+          if (tailPct === 100 || Math.floor(tailPct) !== Math.floor(lastProgressVal) || now - lastProgressEmit >= 120) {
+            lastProgressVal = tailPct;
+            lastProgressEmit = now;
+            const elapsedMs = now - startedAt;
+            const etaSeconds = estimateEtaSeconds(tailPct, elapsedMs) ?? undefined;
+            send('job-status', { id: job.id, status: 'running', progress: tailPct, etaSeconds, elapsedMs });
+          }
+        }
+      }
+    };
+
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
       await new Promise<void>((resolve, reject) => {
-        current = execFile(settings.exePath, buildArgs(job, settings), { windowsHide: true }, (err) => {
-          current = null;
-          if (cancelled) reject(new Error('cancelled')); else if (err) reject(err); else resolve();
-        });
-        current.stdout?.on('data', (d) => send('log', String(d).trimEnd()));
-        current.stderr?.on('data', (d) => send('log', String(d).trimEnd()));
+        const child = execFile(
+          settings.exePath,
+          buildArgs(job, settings),
+          { windowsHide: true },
+          (err) => {
+            if (current === child) current = null;
+            if (cancelledAll || cancelledJobIds.has(job.id)) {
+              reject(new Error('cancelled'));
+            } else if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          },
+        );
+        current = child;
+        child.stdout?.on('data', (d) => handleOutputChunk(String(d), false));
+        child.stderr?.on('data', (d) => handleOutputChunk(String(d), true));
       });
-      if (!fs.existsSync(job.output)) throw new Error('exe finished but output file missing');
-      send('job-status', { id: job.id, status: 'done', outputStat: statImage(job.output) });
+
+      if (stderrRemainder && !isProgressOnlyLine(stderrRemainder)) send('log', stderrRemainder.trimEnd());
+      if (stdoutRemainder && !isProgressOnlyLine(stdoutRemainder)) send('log', stdoutRemainder.trimEnd());
+
+      if (!fs.existsSync(job.output)) {
+        throw new Error('Engine finished but output file was not created');
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+      send('job-status', {
+        id: job.id,
+        status: 'done',
+        progress: 100,
+        etaSeconds: undefined,
+        elapsedMs,
+        outputStat: statImage(job.output),
+      });
     } catch (e) {
+      const wasCancelled = cancelledAll || cancelledJobIds.has(job.id);
       const msg = e instanceof Error ? e.message : String(e);
-      send('job-status', { id: job.id, status: cancelled ? 'cancelled' : 'error', error: msg });
-      send('log', `ERROR ${job.input}: ${msg}`);
+      send('job-status', {
+        id: job.id,
+        status: wasCancelled ? 'cancelled' : 'error',
+        progress: undefined,
+        etaSeconds: undefined,
+        elapsedMs: Date.now() - startedAt,
+        error: wasCancelled ? undefined : msg,
+      });
+      if (wasCancelled) {
+        send('log', `CANCELLED ${job.input}`);
+      } else {
+        send('log', `ERROR ${job.input}: ${msg}`);
+      }
+    } finally {
+      currentJobId = null;
     }
   }
+
+  cancelledJobIds.clear();
   send('queue-done', {});
 }
 
 function createWindow() {
-  win = new BrowserWindow({ width: 1440, height: 900, backgroundColor: '#0b0e13', webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1040,
+    minHeight: 680,
+    backgroundColor: '#1A1917',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
   const dev = process.env.VITE_DEV_SERVER_URL;
-  if (dev) void win.loadURL(dev); else void win.loadFile(path.join(__dirname, '../../dist/index.html'));
+  if (dev) void win.loadURL(dev);
+  else void win.loadFile(path.join(__dirname, '../../dist/index.html'));
 }
 
 app.whenReady().then(() => {
-  ipcMain.handle('settings:get', () => readJson(settingsFile(), DEFAULT_SETTINGS));
-  ipcMain.handle('settings:set', (_e, s: Settings) => { writeJson(settingsFile(), s); return s; });
-  ipcMain.handle('history:get', () => { try { return JSON.parse(fs.readFileSync(historyFile(), 'utf8')); } catch { return []; } });
-  ipcMain.handle('history:add', (_e, entry: unknown) => {
-    let h: unknown[] = []; try { h = JSON.parse(fs.readFileSync(historyFile(), 'utf8')); } catch { /* empty */ }
-    h = [entry, ...h].slice(0, 50); writeJson(historyFile(), h); return h;
+  ipcMain.handle('settings:get', () => loadSettingsWithAutoDetect());
+  ipcMain.handle('settings:set', (_e, s: Settings) => {
+    const merged = { ...DEFAULT_SETTINGS, ...s };
+    writeJson(settingsFile(), merged);
+    return merged;
   });
+
+  ipcMain.handle('engine:detect', () => detectEngine(app.getPath('userData'), app.getAppPath()));
+  ipcMain.handle('engine:download', async () => {
+    if (downloadAbort) {
+      throw new Error('An engine download is already in progress.');
+    }
+    const controller = new AbortController();
+    downloadAbort = controller;
+    try {
+      const exePath = await downloadEngine(
+        engineDir(),
+        (progress) => send('engine-download-progress', progress),
+        controller.signal,
+      );
+      const settings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+      settings.exePath = exePath;
+      writeJson(settingsFile(), settings);
+      return { exePath, settings };
+    } finally {
+      downloadAbort = null;
+    }
+  });
+  ipcMain.handle('engine:cancel-download', () => {
+    downloadAbort?.abort();
+    return true;
+  });
+
+  ipcMain.handle('queue:get', () => normalizeRestoredJobs(readArrayJson<Job>(queueFile())));
+  ipcMain.handle('queue:set', (_e, jobs: Job[]) => {
+    const stripped = jobs.map(({ id, input, output, status, error, progress, elapsedMs, inStat, outStat }) => ({
+      id,
+      input,
+      output,
+      status,
+      error,
+      progress,
+      elapsedMs,
+      inStat,
+      outStat,
+    }));
+    writeJson(queueFile(), stripped);
+    return true;
+  });
+
+  ipcMain.handle('history:get', () => readArrayJson<HistoryEntry>(historyFile()));
+  ipcMain.handle('history:add', (_e, entry: HistoryEntry) => {
+    const existing = readArrayJson<HistoryEntry>(historyFile());
+    const next = [entry, ...existing].slice(0, 50);
+    writeJson(historyFile(), next);
+    return next;
+  });
+  ipcMain.handle('history:clear', () => {
+    writeJson(historyFile(), []);
+    return [];
+  });
+
   ipcMain.handle('pick:exe', async () => {
-    const r = await dialog.showOpenDialog({ title: 'Select realesrgan-ncnn-vulkan.exe', filters: [{ name: 'Executable', extensions: ['exe'] }], properties: ['openFile'] });
+    const r = await dialog.showOpenDialog({
+      title: 'Select realesrgan-ncnn-vulkan.exe',
+      filters: [{ name: 'Executable', extensions: ['exe'] }],
+      properties: ['openFile'],
+    });
     return r.canceled ? null : r.filePaths[0];
   });
   ipcMain.handle('pick:files', async () => {
-    const r = await dialog.showOpenDialog({ filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }], properties: ['openFile', 'multiSelections'] });
+    const r = await dialog.showOpenDialog({
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+      properties: ['openFile', 'multiSelections'],
+    });
     return r.canceled ? [] : r.filePaths;
   });
   ipcMain.handle('pick:folder', async () => {
@@ -111,23 +380,72 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('expand', (_e, paths: string[]) => expandPaths(paths));
   ipcMain.handle('stat', (_e, p: string) => statImage(p));
+  ipcMain.handle('file-exists', (_e, p: string) => {
+    try {
+      return Boolean(p) && fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
   ipcMain.handle('dataurl', (_e, p: string) => {
     try {
       const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
       return `data:image/${ext};base64,${fs.readFileSync(p).toString('base64')}`;
-    } catch { return null; }
+    } catch {
+      return null;
+    }
   });
   ipcMain.handle('paste-image', () => {
     const img = clipboard.readImage();
     if (img.isEmpty()) return null;
-    const dir = path.join(app.getPath('userData'), 'pasted'); fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `paste-${Date.now()}.png`); fs.writeFileSync(file, img.toPNG()); return file;
+    const dir = path.join(app.getPath('userData'), 'pasted');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `paste-${Date.now()}.png`);
+    fs.writeFileSync(file, img.toPNG());
+    return file;
   });
-  ipcMain.handle('queue:run', (_e, jobs: Job[], settings: Settings) => { void runQueue(jobs, settings); return true; });
-  ipcMain.handle('queue:cancel', () => { cancelled = true; current?.kill(); return true; });
-  ipcMain.handle('open-output', (_e, p: string) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); else if (p) void shell.openPath(p); return true; });
-  ipcMain.handle('copy', (_e, text: string) => { clipboard.writeText(text); return true; });
+
+  ipcMain.handle('queue:run', (_e, jobs: Job[], settings: Settings) => {
+    void runQueue(jobs, settings);
+    return true;
+  });
+  ipcMain.handle('queue:cancel', () => {
+    cancelledAll = true;
+    current?.kill();
+    return true;
+  });
+  ipcMain.handle('job:cancel', (_e, jobId: string) => {
+    cancelledJobIds.add(jobId);
+    if (currentJobId === jobId && current) {
+      current.kill();
+    } else {
+      send('job-status', { id: jobId, status: 'cancelled', progress: undefined, etaSeconds: undefined });
+    }
+    return true;
+  });
+
+  ipcMain.handle('open-output', (_e, p: string) => {
+    if (p && fs.existsSync(p)) shell.showItemInFolder(p);
+    else if (p) void shell.openPath(p);
+    return true;
+  });
+  ipcMain.handle('copy', (_e, text: string) => {
+    clipboard.writeText(text);
+    return true;
+  });
+
   createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
 });
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+
+app.on('before-quit', () => {
+  cancelledAll = true;
+  downloadAbort?.abort();
+  current?.kill();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

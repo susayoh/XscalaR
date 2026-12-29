@@ -1,23 +1,63 @@
 /// <reference types="vite/client" />
-interface XscalarBridge {
-  getSettings(): Promise<import('./lib/engine').Settings>;
-  setSettings(s: unknown): Promise<unknown>;
-  getHistory(): Promise<unknown[]>;
-  addHistory(e: unknown): Promise<unknown[]>;
+import type { HistoryEntry, ImageStat, Job, JobStatus, Settings } from './lib/engine';
+
+export interface EngineDownloadProgress {
+  stage: 'downloading' | 'extracting' | 'done' | 'error' | 'cancelled';
+  percent: number;
+  receivedBytes?: number;
+  totalBytes?: number;
+  exePath?: string;
+  message?: string;
+}
+
+export interface EngineDetectionResult {
+  found: string | null;
+  candidates: string[];
+}
+
+export interface JobStatusEvent {
+  id: string;
+  status: JobStatus;
+  error?: string;
+  progress?: number;
+  etaSeconds?: number;
+  elapsedMs?: number;
+  outputStat?: ImageStat;
+}
+
+export interface XscalarBridge {
+  getSettings(): Promise<Settings>;
+  setSettings(s: Settings): Promise<Settings>;
+  detectEngine(): Promise<EngineDetectionResult>;
+  downloadEngine(): Promise<{ exePath: string; settings: Settings }>;
+  cancelEngineDownload(): Promise<boolean>;
+  getQueue(): Promise<Job[]>;
+  setQueue(jobs: Job[]): Promise<boolean>;
+  getHistory(): Promise<HistoryEntry[]>;
+  addHistory(e: HistoryEntry): Promise<HistoryEntry[]>;
+  clearHistory(): Promise<HistoryEntry[]>;
   pickExe(): Promise<string | null>;
   pickFiles(): Promise<string[]>;
   pickFolder(): Promise<string | null>;
   expand(paths: string[]): Promise<string[]>;
-  stat(p: string): Promise<{ path: string; bytes?: number; width?: number; height?: number }>;
+  stat(p: string): Promise<ImageStat>;
+  fileExists(p: string): Promise<boolean>;
   dataUrl(p: string): Promise<string | null>;
   pasteImage(): Promise<string | null>;
-  runQueue(jobs: unknown, settings: unknown): Promise<boolean>;
+  runQueue(jobs: Job[], settings: Settings): Promise<boolean>;
   cancelQueue(): Promise<boolean>;
+  cancelJob(jobId: string): Promise<boolean>;
   openOutput(p: string): Promise<boolean>;
   copy(t: string): Promise<boolean>;
   pathForFile(f: File): string;
-  onLog(cb: (line: string) => void): void;
-  onJobStatus(cb: (s: { id: string; status: string; error?: string; outputStat?: { bytes?: number; width?: number; height?: number } }) => void): void;
-  onQueueDone(cb: () => void): void;
+  onLog(cb: (line: string) => void): () => void;
+  onJobStatus(cb: (s: JobStatusEvent) => void): () => void;
+  onQueueDone(cb: () => void): () => void;
+  onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
 }
-interface Window { xscalar?: XscalarBridge; }
+
+declare global {
+  interface Window {
+    xscalar?: XscalarBridge;
+  }
+}
