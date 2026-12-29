@@ -1,7 +1,15 @@
-export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
-export type Model = (typeof MODELS)[number];
+import type { EngineKind, ModelSpec, OnnxProvider } from './models';
+
+export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'ultrasharp-4x', '4xNomos8kSC', '4xLSDIRplusC', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
+export type Model = string;
 export type Format = 'png' | 'jpg' | 'webp';
 export type Density = 'comfortable' | 'compact';
+
+/** Ensemble-ready target contract so multiple NCNN/ONNX models can be run and blended later. */
+export interface ModelRunTarget {
+  modelId: string;
+  weight?: number;
+}
 
 export const DEFAULT_NAME_TEMPLATE = '{name}_x{scale}_{model}';
 export const NAME_TEMPLATE_PRESETS = [
@@ -42,6 +50,12 @@ export interface Settings {
   qualityMode: boolean;
   shiftedPass: boolean;
   lastTileByGpuModel: Record<string, number>;
+  onnxTileSize: number;
+  onnxOverlap: number;
+  onnxProvider: OnnxProvider;
+  onnxAllowFp16: boolean;
+  customOnnxModels: ModelSpec[];
+  lastOnnxTileByProviderModel: Record<string, number>;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -63,6 +77,12 @@ export const DEFAULT_SETTINGS: Settings = {
   qualityMode: false,
   shiftedPass: false,
   lastTileByGpuModel: {},
+  onnxTileSize: 256,
+  onnxOverlap: 32,
+  onnxProvider: 'dml',
+  onnxAllowFp16: false,
+  customOnnxModels: [],
+  lastOnnxTileByProviderModel: {},
 };
 
 export function parseGpuName(line: string): string | null {
@@ -127,7 +147,7 @@ export function computeTileGrid(
   const safeW = Math.max(1, Math.round(imgWidth));
   const safeH = Math.max(1, Math.round(imgHeight));
   const rawCrop = Math.max(64, Math.round(cropSize));
-  const safeOverlap = Math.min(clampOverlap(overlap), Math.max(32, Math.floor(rawCrop / 2)));
+  const safeOverlap = Math.min(Math.max(0, Math.round(overlap)), Math.max(16, Math.floor(rawCrop / 2)));
   const safeCrop = rawCrop;
 
   if (safeW <= safeCrop && safeH <= safeCrop) {
@@ -202,7 +222,7 @@ export function computeShiftedTileGrid(
   const safeW = Math.max(1, Math.round(imgWidth));
   const safeH = Math.max(1, Math.round(imgHeight));
   const rawCrop = Math.max(64, Math.round(cropSize));
-  const safeOverlap = Math.min(clampOverlap(overlap), Math.max(32, Math.floor(rawCrop / 2)));
+  const safeOverlap = Math.min(Math.max(0, Math.round(overlap)), Math.max(16, Math.floor(rawCrop / 2)));
   const safeCrop = rawCrop;
   if (safeW <= safeCrop && safeH <= safeCrop) {
     return computeTileGrid(safeW, safeH, safeCrop, safeOverlap);
@@ -486,6 +506,8 @@ export interface Job {
   flaggedTiles?: number[];
   rerunTiles?: number[];
   usedTileSize?: number;
+  engine?: EngineKind;
+  provider?: string;
 }
 
 export interface HistoryItemSnapshot {
@@ -504,6 +526,8 @@ export interface HistoryEntry {
   failed?: number;
   skipped?: number;
   model: Model;
+  engine?: EngineKind;
+  provider?: string;
   scale: 2 | 3 | 4;
   format?: Format;
   nameTemplate?: string;

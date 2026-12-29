@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BUILTIN_MODELS,
+  DEFAULT_ONNX_MODEL_ID,
+  engineForModel,
+  isLikelyFp16Model,
+  nchwFloat32ToRgba,
+  nextOnnxFallbackTileSize,
+  ONNX_MODELS,
+  rgbaToNchwFloat32,
+} from '../src/lib/models';
+import {
   auditTileSharpness,
   buildArgs,
   clampJpgQuality,
@@ -251,5 +261,44 @@ describe('engine', () => {
     expect(flags.map((f) => f.index)).toEqual([1, 2]);
     expect(flags[0].reasons.join(' ')).toMatch(/sharpness drop/i);
     expect(flags[1].reasons.join(' ')).toMatch(/overlap disagreement/i);
+  });
+
+  it('unifies NCNN and ONNX model registry and converts/validates NCHW float32 tensors', () => {
+    expect(DEFAULT_ONNX_MODEL_ID).toBe('4xPurePhoto-RealPLSKR');
+    expect(engineForModel('realesrgan-x4plus')).toBe('ncnn');
+    expect(engineForModel('4xPurePhoto-RealPLSKR')).toBe('onnx');
+    expect(engineForModel('4x-UltraSharpV2_Lite')).toBe('onnx');
+    expect(engineForModel('4x-UltraSharpV2')).toBe('onnx');
+    expect(engineForModel('4xNomos2_hq_dat2')).toBe('onnx');
+    expect(BUILTIN_MODELS.some((m) => m.id === 'ultrasharp-4x')).toBe(true);
+    expect(ONNX_MODELS.filter((m) => m.nonCommercial).map((m) => m.id)).toEqual([
+      '4x-UltraSharpV2_Lite',
+      '4x-UltraSharpV2',
+    ]);
+    expect(isLikelyFp16Model({ id: 'custom-dat2-fp16', fileName: 'x.onnx' })).toBe(true);
+    expect(isLikelyFp16Model({ id: '4xPurePhoto-RealPLSKR', precision: 'fp32' })).toBe(false);
+    expect(nextOnnxFallbackTileSize(512)).toBe(256);
+    expect(nextOnnxFallbackTileSize(256)).toBe(128);
+    expect(nextOnnxFallbackTileSize(128)).toBe(64);
+    expect(nextOnnxFallbackTileSize(64)).toBeNull();
+
+    // Roundtrip RGBA -> NCHW Float32 -> RGBA
+    const rgba = new Uint8Array([
+      255, 0, 128, 255,
+      10, 200, 50, 255,
+    ]);
+    const chw = rgbaToNchwFloat32(rgba, 2, 1);
+    expect(chw[0]).toBeCloseTo(1, 4);
+    expect(chw[2]).toBeCloseTo(0, 4);
+    expect(chw[4]).toBeCloseTo(128 / 255, 4);
+    const back = nchwFloat32ToRgba(chw, 2, 1);
+    expect(back.hasNonFinite).toBe(false);
+    expect([...back.buffer]).toEqual([...rgba]);
+
+    // NaN / Infinity detection
+    chw[1] = Number.NaN;
+    const bad = nchwFloat32ToRgba(chw, 2, 1);
+    expect(bad.hasNonFinite).toBe(true);
+    expect(bad.nonFiniteCount).toBe(1);
   });
 });
