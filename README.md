@@ -1,39 +1,97 @@
 # XscalaR
 
-AI image upscaler workstation for Windows. Electron + React + TypeScript + Vite + Tailwind, UI styled after FrameTrace-Pro (warm charcoal, terracotta accent, Plus Jakarta Sans / IBM Plex Mono).
+AI image upscaler workstation for Windows. Built with Electron, React, TypeScript, Vite, and Tailwind CSS — styled in a warm charcoal, editorial FrameTrace-Pro palette.
 
-Powered by [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) NCNN/Vulkan — runs on AMD/NVIDIA/Intel GPUs, no CUDA or Python needed.
+Powered by [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) NCNN/Vulkan — runs locally on AMD, NVIDIA, and Intel GPUs with no CUDA or Python required.
+
+> Engine binaries and model weights are **never** committed to this repository. Download them in-app via **Settings → Download engine** or manually from the Real-ESRGAN releases page.
+
+## Screenshots
+
+| Main Workstation (Before/After Slider) | Settings View |
+| --- | --- |
+| ![XscalaR workstation with before/after slider](docs/screenshot-main.png) | ![XscalaR Settings view](docs/screenshot-settings.png) |
+
+## Features (v1)
+
+- **Automatic Engine Detection & In-App Download**: Automatically searches `userData/engine`, `./engine/`, system `PATH`, `Downloads`, and common drive-root `realesrgan-ncnn-vulkan-*` folders on first run. Still lets you override manually or click **Download engine** in Settings to fetch the official Windows release zip directly into `userData/engine` with progress and cancel support.
+- **Dedicated Settings View (`Ctrl+,`)**: Configure engine path, default model/scale/format, tile size, output folder, naming templates, skip-existing behavior, and UI density (`Comfortable` / `Compact`). All settings persist automatically to `userData/settings.json`.
+- **Live Progress, ETA & Per-Item Cancel**: Parses Real-ESRGAN NCNN stderr progress percentages, computes live ETA, and lets you cancel individual queued/running items without aborting the entire queue (or **Cancel All** via `Esc`).
+- **Polished Before/After Compare Viewer**: Smooth draggable split slider, `←` / `→` keyboard nudge (`Shift` for 10% steps), `Fit` and native `100%` zoom toggles, drag-to-pan when zoomed, side-by-side comparison mode, transparency checkerboard, and double-click `Fit` ↔ `100%`.
+- **Persistent Queue**: Drag-and-drop rows to reorder, remove individual items, **Remove done**, and automatically persist/restore queue state across restarts (`userData/queue.json`).
+- **Output Naming Templates & Skip Existing**: Customize filenames with `{name}`, `{scale}`, `{model}`, `{format}` / `{ext}` (default `{name}_x{scale}_{model}`), with live preview and optional skip-existing toggle.
+- **Recent Jobs Panel**: Browse past runs with completion counts and click **Re-open** to reload a batch into the queue and preview.
+- **Portable Windows Build**: Packaged via `electron-builder --win portable`.
 
 ## Setup
 
-1. Download the portable Windows executable zip from Real-ESRGAN releases (`realesrgan-ncnn-vulkan-*-windows.zip`) and extract it. It contains `realesrgan-ncnn-vulkan.exe` plus a `models/` folder — keep them together.
-2. Install and run XscalaR:
+### 1. Install dependencies
+
+```powershell
+npm install
+npm run build
+npm start
+```
+
+### Windows Note: If Electron Install Scripts Are Blocked
+
+Some Windows environments block npm lifecycle scripts or fail inside Electron's default installer, leaving `node_modules/electron/dist/electron.exe` missing.
+
+**Automatic helper (included):** XscalaR ships `scripts/ensure-electron.js` wired to `postinstall`. If you skipped scripts during `npm install`, run:
+
+```powershell
+npm run setup:electron
+```
+
+It checks your local Electron cache first (falling back to downloading the matching release zip from GitHub), extracts it into `node_modules/electron/dist`, and writes `node_modules/electron/path.txt`.
+
+**Manual fix:**
+1. Check the installed Electron version in `node_modules/electron/package.json` (e.g. `33.4.11`).
+2. Download `electron-v<version>-win32-x64.zip` from https://github.com/electron/electron/releases (or grab it from `%LOCALAPPDATA%\electron\Cache`).
+3. Extract the zip contents into `node_modules/electron/dist/`.
+4. Create `node_modules/electron/path.txt` containing the single line:
+   ```text
+   electron.exe
    ```
-   npm install
-   npm run build
-   npm start
-   ```
-3. On first run, click **Select exe…** (right panel) and point it at `realesrgan-ncnn-vulkan.exe`. The path is saved in app settings, never committed.
+5. Verify `node_modules/electron/dist/electron.exe` exists, then run `npm start`.
+
+### 2. Configure Real-ESRGAN Engine
+
+On first launch, XscalaR automatically checks common locations for `realesrgan-ncnn-vulkan.exe`. If none is found, open **Settings** (`Ctrl+,`) and pick one of:
+- **Download engine**: Downloads `realesrgan-ncnn-vulkan-20220424-windows.zip` (`v0.2.5.0`) into `userData/engine` and configures the path automatically.
+- **Auto-detect**: Re-scans `userData/engine`, `./engine/`, `PATH`, `Downloads`, and drive roots.
+- **Browse exe…**: Point manually to your `realesrgan-ncnn-vulkan.exe` (keep the `models/` folder in the same directory).
 
 ## Usage
 
-- Drag images or folders into the window, **Open images/folder**, Ctrl+O, or paste an image with Ctrl+V.
-- Pick model (`realesrgan-x4plus` for photos, `realesrnet-x4plus` for less hallucinated detail, `realesrgan-x4plus-anime` for anime), scale 2x/3x/4x, format png/jpg/webp, optional tile size (lower it, e.g. 128–256, on low-VRAM GPUs), and output folder (default: next to the input, named `<name>_x<scale>.<format>`).
-- **Upscale All** (Ctrl+Enter) processes the queue sequentially; **Cancel** (Esc) kills the running job. Per-item errors don't stop the queue.
-- Click a finished item for the before/after slider (drag), side-by-side toggle, zoom, dimensions/sizes, copy output path, or show in Explorer.
-- Recent job runs are persisted locally.
+- Drag images or folders into the window, click **Open images** / **Open folder**, press `Ctrl+O`, or paste an image from the clipboard with `Ctrl+V`.
+- Choose model (`realesrgan-x4plus` for photos, `realesrnet-x4plus` for smoother faithful detail, `realesrgan-x4plus-anime` for anime/illustrations), scale (`2x`/`3x`/`4x`), format (`png`/`jpg`/`webp`), and optional tile size (try `128`–`256` on lower-VRAM GPUs).
+- Click **Upscale All** (`Ctrl+Enter`) to process the queue sequentially. Hover any item to cancel or remove it individually; **Cancel All** (`Esc`) stops the queue.
+- Click a finished item to compare before/after with the slider or side-by-side mode, check output dimensions/file sizes, copy the output path, or open it in Explorer.
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+O` | Open images |
+| `Ctrl+Enter` | Upscale queue |
+| `Ctrl+V` | Paste image from clipboard |
+| `Ctrl+,` | Toggle Settings view |
+| `←` / `→` | Nudge before/after slider by 2% (`Shift` = 10%) |
+| `Esc` | Close Settings or cancel running queue |
 
 ## Development
 
-```
-npm run dev        # Vite renderer only (no Electron bridge)
-npm run typecheck
-npm test           # engine arg-building / queue unit tests
-npm run build      # renderer + Electron main
-npm run dist       # portable Windows exe via electron-builder
+```powershell
+npm run dev             # Vite renderer only (no Electron bridge)
+npm run setup:electron  # Ensure Electron binary is extracted on Windows
+npm run typecheck       # Type-check renderer and Electron main
+npm test                # Run Vitest unit tests
+npm run build           # Build renderer + Electron main
+npm run dist            # Build portable Windows exe via electron-builder
 ```
 
-## Credits & license
+## Credits & License
 
-- Real-ESRGAN by Xintao Wang et al., BSD-3-Clause. NCNN/Vulkan port based on Tencent ncnn.
-- XscalaR itself: MIT. Model binaries and the NCNN exe are **not** included in this repo; download them from the Real-ESRGAN releases page.
+- [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang et al. (BSD-3-Clause). NCNN/Vulkan port based on Tencent ncnn.
+- XscalaR: MIT License. Model binaries and the NCNN executable are **not** bundled in this repository.
