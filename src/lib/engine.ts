@@ -178,6 +178,9 @@ export interface Settings {
   ensembleWeight: number;
   notifyOnComplete: boolean;
   autoOpenOutputOnComplete: boolean;
+  watchFolderPath: string;
+  watchFolderEnabled: boolean;
+  watchFolderAutoRun: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -214,6 +217,9 @@ export const DEFAULT_SETTINGS: Settings = {
   ensembleWeight: 0.5,
   notifyOnComplete: true,
   autoOpenOutputOnComplete: false,
+  watchFolderPath: '',
+  watchFolderEnabled: false,
+  watchFolderAutoRun: true,
 };
 
 export function parseGpuName(line: string): string | null {
@@ -879,6 +885,51 @@ export function buildArgs(
 
 export function isImagePath(p: string): boolean {
   return /\.(png|jpe?g|webp|bmp)$/i.test(p);
+}
+
+function normalizeCmpPath(p: string): string {
+  return p.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export function isLikelyGeneratedOutputName(fileName: string): boolean {
+  const base = fileName.split(/[\\/]/).pop() || fileName;
+  return /_x[234](?:_|\.)/i.test(base);
+}
+
+/**
+ * Guards Watch Folder mode against non-image files, duplicates, and infinite
+ * re-upscaling loops on XscalaR's own outputs.
+ */
+export function shouldSkipWatchFile(params: {
+  filePath: string;
+  watchDir: string;
+  outputDir?: string;
+  existingInputs?: ReadonlySet<string> | readonly string[];
+  knownOutputs?: ReadonlySet<string> | readonly string[];
+}): boolean {
+  if (!isImagePath(params.filePath)) return true;
+  const cmpFile = normalizeCmpPath(params.filePath);
+  const cmpWatch = normalizeCmpPath(params.watchDir);
+  const cmpOut = params.outputDir ? normalizeCmpPath(params.outputDir) : '';
+
+  if (params.existingInputs) {
+    const arr = Array.isArray(params.existingInputs) ? params.existingInputs : [...params.existingInputs];
+    if (arr.some((p) => normalizeCmpPath(p) === cmpFile)) return true;
+  }
+  if (params.knownOutputs) {
+    const arr = Array.isArray(params.knownOutputs) ? params.knownOutputs : [...params.knownOutputs];
+    if (arr.some((p) => normalizeCmpPath(p) === cmpFile)) return true;
+  }
+
+  // If outputDir is a dedicated subfolder inside watchDir, ignore everything written into it
+  if (cmpOut && cmpOut !== cmpWatch && cmpFile.startsWith(`${cmpOut}/`)) {
+    return true;
+  }
+  // If outputs go back into the watched folder (same folder or unset outputDir), skip generated _x2/_x3/_x4 names
+  if ((!cmpOut || cmpOut === cmpWatch) && isLikelyGeneratedOutputName(params.filePath)) {
+    return true;
+  }
+  return false;
 }
 
 export function nextQueued(jobs: Job[]): Job | undefined {

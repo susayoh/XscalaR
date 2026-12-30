@@ -38,12 +38,17 @@ import type {
   EngineDownloadProgress,
   OnnxDownloadProgress,
   OnnxModelStatus,
+  WatchFolderStatus,
 } from '../vite-env';
 
 interface SettingsModalProps {
   settings: Settings;
   engineExists: boolean;
   running?: boolean;
+  watchStatus?: WatchFolderStatus;
+  onPickWatchFolder?: () => void;
+  onToggleWatch?: () => void;
+  onToggleWatchPause?: () => void;
   downloadProgress: EngineDownloadProgress | null;
   downloading: boolean;
   onnxModels: OnnxModelStatus[];
@@ -81,6 +86,10 @@ export function SettingsModal({
   settings,
   engineExists,
   running = false,
+  watchStatus,
+  onPickWatchFolder,
+  onToggleWatch,
+  onToggleWatchPause,
   downloadProgress,
   downloading,
   onnxModels,
@@ -1147,6 +1156,69 @@ export function SettingsModal({
               />
               <span className="text-xs text-[#ECEAE4]">Auto-open output folder when batch finishes</span>
             </label>
+          </section>
+
+          {/* Watch Folder Mode */}
+          <section className={sectionCard}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={sectionTitle}>Watch Folder Mode</span>
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                  watchStatus?.active
+                    ? watchStatus.paused
+                      ? 'text-amber-300 border-amber-400/40 bg-amber-400/10'
+                      : 'text-[#6B9E78] border-[#6B9E78]/40 bg-[#6B9E78]/10'
+                    : 'text-[#6E6A63] border-[#2A2824] bg-[#141311]'
+                }`}
+              >
+                {watchStatus?.active
+                  ? watchStatus.paused
+                    ? `Paused${watchStatus.bufferedCount ? ` (${watchStatus.bufferedCount} buffered)` : ''}`
+                    : 'Watching live'
+                  : 'Stopped'}
+              </span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                className={fieldCls}
+                value={settings.watchFolderPath}
+                placeholder="Select a folder to auto-queue newly dropped images"
+                onChange={(e) => onSave({ ...settings, watchFolderPath: e.target.value })}
+              />
+              {onPickWatchFolder && (
+                <button className={btnCls} onClick={onPickWatchFolder}>
+                  Browse…
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onToggleWatch && (
+                <button
+                  className={watchStatus?.active ? btnCls : primaryBtnCls}
+                  onClick={onToggleWatch}
+                >
+                  {watchStatus?.active ? 'Stop watching' : 'Start watching'}
+                </button>
+              )}
+              {watchStatus?.active && onToggleWatchPause && (
+                <button className={btnCls} onClick={onToggleWatchPause}>
+                  {watchStatus.paused ? 'Resume' : 'Pause'}
+                </button>
+              )}
+              <label className="flex items-center gap-2 ml-auto cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.watchFolderAutoRun}
+                  onChange={(e) => onSave({ ...settings, watchFolderAutoRun: e.target.checked })}
+                  className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                />
+                <span className="text-xs text-[#ECEAE4]">Auto-upscale dropped images</span>
+              </label>
+            </div>
+            <p className="text-[10px] text-[#6E6A63]">
+              Existing files are skipped when starting. Newly added images wait until fully written before queuing; output files are ignored to prevent loops.
+            </p>
           </section>
 
           {/* Storage & Maintenance */}

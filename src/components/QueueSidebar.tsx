@@ -3,6 +3,7 @@ import { formatBytes, formatDuration, hasJobConfigOverride } from '../lib/engine
 import type { HistoryEntry, Job } from '../lib/engine';
 import { engineForModel } from '../lib/models';
 import type { ModelSpec } from '../lib/models';
+import type { WatchFolderStatus } from '../vite-env';
 
 export interface QueueItem extends Job {
   thumb?: string;
@@ -16,6 +17,8 @@ interface QueueSidebarProps {
   running: boolean;
   compact: boolean;
   customOnnxModels?: ModelSpec[];
+  watchStatus?: WatchFolderStatus;
+  watchFolderPath?: string;
   onSelect: (id: string) => void;
   onReorder: (fromIndex: number, toIndex: number) => void;
   onRemoveItem: (id: string) => void;
@@ -26,6 +29,9 @@ interface QueueSidebarProps {
   onReopenHistory: (entry: HistoryEntry) => void;
   onRemoveHistoryItem: (target: { id?: string; index: number }) => void;
   onClearHistory: () => void;
+  onToggleWatch?: () => void;
+  onToggleWatchPause?: () => void;
+  onPickWatchFolder?: () => void;
 }
 
 const statusColor: Record<string, string> = {
@@ -46,6 +52,8 @@ export function QueueSidebar({
   running,
   compact,
   customOnnxModels = [],
+  watchStatus,
+  watchFolderPath,
   onSelect,
   onReorder,
   onRemoveItem,
@@ -56,6 +64,9 @@ export function QueueSidebar({
   onReopenHistory,
   onRemoveHistoryItem,
   onClearHistory,
+  onToggleWatch,
+  onToggleWatchPause,
+  onPickWatchFolder,
 }: QueueSidebarProps) {
   const [tab, setTab] = useState<'queue' | 'recent'>('queue');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
@@ -380,6 +391,68 @@ export function QueueSidebar({
           </div>
         </>
       )}
+
+      {/* Watch Folder footer bar */}
+      <div className="shrink-0 border-t border-[#2A2824] bg-[#181715] px-2.5 py-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                watchStatus?.active
+                  ? watchStatus.paused
+                    ? 'bg-amber-400'
+                    : 'bg-[#6B9E78] animate-pulse'
+                  : 'bg-[#6E6A63]/60'
+              }`}
+            />
+            <span className="text-[9.5px] font-mono uppercase tracking-wider text-[#A6A29A] truncate">
+              {watchStatus?.active
+                ? watchStatus.paused
+                  ? `Paused${watchStatus.bufferedCount ? ` (${watchStatus.bufferedCount})` : ''}`
+                  : 'Watching'
+                : 'Watch Folder'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {watchStatus?.active && onToggleWatchPause && (
+              <button
+                onClick={onToggleWatchPause}
+                className="px-1.5 py-0.5 rounded text-[9.5px] font-mono border border-[#312F2B] bg-[#22211E] hover:bg-[#2C2A26] text-[#ECEAE4] cursor-pointer"
+              >
+                {watchStatus.paused ? 'Resume' : 'Pause'}
+              </button>
+            )}
+            {onToggleWatch && (
+              <button
+                onClick={onToggleWatch}
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border cursor-pointer ${
+                  watchStatus?.active
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
+                    : 'border-[#D97757]/50 bg-[#D97757]/15 text-[#D97757] hover:bg-[#D97757]/25'
+                }`}
+              >
+                {watchStatus?.active ? 'Stop' : 'Start'}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1 min-w-0">
+          <span
+            className="text-[9px] font-mono text-[#6E6A63] truncate flex-1"
+            title={watchStatus?.folder || watchFolderPath || 'Pick a folder to auto-queue new images'}
+          >
+            {(watchStatus?.folder || watchFolderPath || 'Not configured').split(/[\\/]/).filter(Boolean).pop() || 'Not configured'}
+          </span>
+          {onPickWatchFolder && (
+            <button
+              onClick={onPickWatchFolder}
+              className="text-[9px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer shrink-0"
+            >
+              folder…
+            </button>
+          )}
+        </div>
+      </div>
     </aside>
   );
 }

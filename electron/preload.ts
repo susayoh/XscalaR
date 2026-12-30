@@ -49,6 +49,11 @@ contextBridge.exposeInMainWorld('xscalar', {
   getDiskUsage: () => ipcRenderer.invoke('maintenance:get-disk-usage'),
   cleanupTempFiles: () => ipcRenderer.invoke('maintenance:cleanup-temp'),
   openUserData: () => ipcRenderer.invoke('maintenance:open-user-data'),
+  watchStart: (folder: string, opts?: unknown) => ipcRenderer.invoke('watch:start', folder, opts),
+  watchStop: () => ipcRenderer.invoke('watch:stop'),
+  watchPause: () => ipcRenderer.invoke('watch:pause'),
+  watchResume: () => ipcRenderer.invoke('watch:resume'),
+  watchStatus: () => ipcRenderer.invoke('watch:status'),
   openOutput: (p: string) => ipcRenderer.invoke('open-output', p),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
   pathForFile: (f: File) => webUtils.getPathForFile(f),
@@ -60,4 +65,6 @@ contextBridge.exposeInMainWorld('xscalar', {
   onOnnxDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('onnx-download-progress', cb),
   onFaceDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('face-download-progress', cb),
   onCropPreviewProgress: (cb: (p: unknown) => void) => subscribe<unknown>('crop-preview-progress', cb),
+  onWatchStatus: (cb: (s: unknown) => void) => subscribe<unknown>('watch-status', cb),
+  onWatchFile: (cb: (filePath: string) => void) => subscribe<string>('watch-file-detected', cb),
 });

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { cleanupTempFiles, isXscalarTempName, measureDiskUsage } from '../electron/maintenance';
+import { WatchFolderService } from '../electron/watch-folder';
 import {
   applyAffine,
   buildFeatheredFaceMask,
@@ -49,9 +50,11 @@ import {
   hasJobConfigOverride,
   isEnsembleActive,
   isImagePath,
+  isLikelyGeneratedOutputName,
   isProgressOnlyLine,
   pickJobConfigOverride,
   resolveJobSettings,
+  shouldSkipWatchFile,
   laplacianVariance,
   meanAbsLumaDiff,
   needsPostProcess,
@@ -533,6 +536,63 @@ describe('engine', () => {
       expect(fs.existsSync(path.join(tempDir, 'unrelated.tmp'))).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('guards Watch Folder mode against duplicates, non-images, and output loops', async () => {
+    expect(isLikelyGeneratedOutputName('photo_x4_4xPurePhoto-RealPLSKR.png')).toBe(true);
+    expect(isLikelyGeneratedOutputName('photo_x2.jpg')).toBe(true);
+    expect(isLikelyGeneratedOutputName('vacation_portrait.png')).toBe(false);
+
+    expect(
+      shouldSkipWatchFile({
+        filePath: 'C:\\watch\\notes.txt',
+        watchDir: 'C:\\watch',
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipWatchFile({
+        filePath: 'C:\\watch\\out\\photo.png',
+        watchDir: 'C:\\watch',
+        outputDir: 'C:\\watch\\out',
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipWatchFile({
+        filePath: 'C:\\watch\\photo_x4_realesrgan-x4plus.png',
+        watchDir: 'C:\\watch',
+        outputDir: '',
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipWatchFile({
+        filePath: 'C:\\watch\\new_shot.png',
+        watchDir: 'C:\\watch',
+        outputDir: 'C:\\watch\\out',
+      }),
+    ).toBe(false);
+
+    // WatchFolderService skips pre-existing files, buffers while paused, and flushes on resume
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-test-watch-'));
+    const received: string[] = [];
+    const watcher = new WatchFolderService({
+      onFile: (f) => received.push(path.basename(f)),
+      onStatus: () => {},
+    });
+    try {
+      fs.writeFileSync(path.join(tmp, 'old.png'), Buffer.alloc(128));
+      watcher.start(tmp, { ignoreExisting: true });
+      watcher.pause();
+      fs.writeFileSync(path.join(tmp, 'drop1.png'), Buffer.alloc(256));
+      await new Promise((r) => setTimeout(r, 1400));
+      expect(received).toEqual([]);
+      expect(watcher.getStatus().bufferedCount).toBe(1);
+      watcher.resume();
+      expect(received).toEqual(['drop1.png']);
+      expect(watcher.getStatus().bufferedCount).toBe(0);
+    } finally {
+      watcher.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

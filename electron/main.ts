@@ -37,6 +37,7 @@ import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
 import { runFaceRestoreInWorker } from './face-runner';
 import { cleanupTempFiles, measureDiskUsage } from './maintenance';
+import { WatchFolderService } from './watch-folder';
 import {
   deleteModelBySpec,
   deleteOnnxModel,
@@ -74,6 +75,12 @@ const cancelledJobIds = new Set<string>();
 let downloadAbort: AbortController | null = null;
 let cropPreviewCancelled = false;
 let cropPreviewRunning = false;
+
+const watchService = new WatchFolderService({
+  onFile: (filePath) => send('watch-file-detected', filePath),
+  onStatus: (status) => send('watch-status', status),
+  onLog: (line) => send('log', line),
+});
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const historyFile = () => path.join(app.getPath('userData'), 'history.json');
@@ -826,6 +833,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
+      watchService.markKnownOutput(job.output);
       const res = await executeWithOptionalEnsemble(job, jobSettings, resumeDir, {
         onLog: (line) => send('log', line),
         onProgress: (pct) => {
@@ -1010,6 +1018,7 @@ app.whenReady().then(() => {
       threads: normalizeThreads(s.threads),
     };
     writeJson(settingsFile(), merged);
+    watchService.setOutputDir(merged.outputDir);
     return merged;
   });
 
@@ -1355,6 +1364,29 @@ app.whenReady().then(() => {
     return true;
   });
 
+  ipcMain.handle('watch:start', (_e, folder: string, opts?: { outputDir?: string; ignoreExisting?: boolean }) => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const status = watchService.start(folder, {
+      outputDir: opts?.outputDir ?? s.outputDir,
+      ignoreExisting: opts?.ignoreExisting ?? true,
+    });
+    const next: Settings = { ...s, watchFolderPath: folder, watchFolderEnabled: true };
+    writeJson(settingsFile(), next);
+    send('settings-updated', next);
+    return status;
+  });
+  ipcMain.handle('watch:stop', () => {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const status = watchService.stop();
+    const next: Settings = { ...s, watchFolderEnabled: false };
+    writeJson(settingsFile(), next);
+    send('settings-updated', next);
+    return status;
+  });
+  ipcMain.handle('watch:pause', () => watchService.pause());
+  ipcMain.handle('watch:resume', () => watchService.resume());
+  ipcMain.handle('watch:status', () => watchService.getStatus());
+
   ipcMain.handle('open-output', (_e, p: string) => {
     if (p && fs.existsSync(p)) shell.showItemInFolder(p);
     else if (p) void shell.openPath(p);
@@ -1373,6 +1405,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   cancelledAll = true;
+  watchService.stop();
   downloadAbort?.abort();
   onnxDownloadAbort?.abort();
   faceDownloadAbort?.abort();

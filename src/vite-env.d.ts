@@ -95,6 +95,13 @@ export interface DiskUsageReport {
   totalBytes: number;
 }
 
+export interface WatchFolderStatus {
+  active: boolean;
+  paused: boolean;
+  folder: string;
+  bufferedCount: number;
+}
+
 export interface XscalarBridge {
   getSettings(): Promise<Settings>;
   setSettings(s: Settings): Promise<Settings>;
@@ -145,6 +152,11 @@ export interface XscalarBridge {
   getDiskUsage?(): Promise<DiskUsageReport>;
   cleanupTempFiles?(): Promise<{ freedBytes: number; removedEntries: number; usage: DiskUsageReport }>;
   openUserData?(): Promise<boolean>;
+  watchStart?(folder: string, opts?: { outputDir?: string; ignoreExisting?: boolean }): Promise<WatchFolderStatus>;
+  watchStop?(): Promise<WatchFolderStatus>;
+  watchPause?(): Promise<WatchFolderStatus>;
+  watchResume?(): Promise<WatchFolderStatus>;
+  watchStatus?(): Promise<WatchFolderStatus>;
   openOutput(p: string): Promise<boolean>;
   copy(t: string): Promise<boolean>;
   pathForFile(f: File): string;
@@ -156,6 +168,8 @@ export interface XscalarBridge {
   onOnnxDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
   onFaceDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
   onCropPreviewProgress?(cb: (p: CropPreviewProgressEvent) => void): () => void;
+  onWatchStatus?(cb: (s: WatchFolderStatus) => void): () => void;
+  onWatchFile?(cb: (filePath: string) => void): () => void;
 }
 
 declare global {

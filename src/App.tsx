@@ -34,7 +34,7 @@ import {
   resolveModel,
 } from './lib/models';
 import type { OnnxProvider } from './lib/models';
-import type { EngineDownloadProgress, OnnxDownloadProgress, OnnxModelStatus } from './vite-env';
+import type { EngineDownloadProgress, OnnxDownloadProgress, OnnxModelStatus, WatchFolderStatus } from './vite-env';
 import { CompareViewer } from './components/CompareViewer';
 import { CropPreviewModal } from './components/CropPreviewModal';
 import { QueueSidebar } from './components/QueueSidebar';
@@ -72,6 +72,12 @@ export default function App() {
   const [faceDownload, setFaceDownload] = useState<OnnxDownloadProgress | null>(null);
   const [editScope, setEditScope] = useState<'global' | 'item'>('global');
   const [notice, setNotice] = useState<string | null>(null);
+  const [watchStatus, setWatchStatus] = useState<WatchFolderStatus>({
+    active: false,
+    paused: false,
+    folder: '',
+    bufferedCount: 0,
+  });
   const [logHeight, setLogHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('xscalar.logHeight'));
@@ -93,6 +99,12 @@ export default function App() {
   settingsRef.current = settings;
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const watchStatusRef = useRef(watchStatus);
+  watchStatusRef.current = watchStatus;
+  const addPathsRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
+  const runAllRef = useRef<() => Promise<void>>(async () => {});
   const hydratedQueueRef = useRef(false);
   const activeRunMetaRef = useRef<{ ids: string[]; model: string; scale: 2 | 3 | 4; format: Format; nameTemplate: string } | null>(null);
   const persistTimerRef = useRef<number | null>(null);
@@ -213,6 +225,7 @@ export default function App() {
       }
     });
     void b.getHistory().then(setHistory);
+    if (b.watchStatus) void b.watchStatus().then(setWatchStatus);
     if (b.listOnnxModels) void b.listOnnxModels().then(setOnnxModels);
     if (b.listFaceModels) void b.listFaceModels().then(setFaceModels);
     void b.getQueue().then((restored) => {
@@ -296,7 +309,37 @@ export default function App() {
         void b.addHistory(entry).then(setHistory);
         showNotice(`Queue finished: ${completed} done${skipped ? `, ${skipped} skipped` : ''}${failed ? `, ${failed} failed` : ''}`);
       }
+      // If Watch Folder mode is actively running with auto-run, drain any images dropped while busy
+      const ws = watchStatusRef.current;
+      const s = settingsRef.current;
+      if (ws.active && !ws.paused && s.watchFolderAutoRun) {
+        const queuedLeft = itemsRef.current.some((i) => i.status === 'queued');
+        if (queuedLeft) {
+          window.setTimeout(() => {
+            if (!runningRef.current && watchStatusRef.current.active && !watchStatusRef.current.paused) {
+              void runAllRef.current();
+            }
+          }, 250);
+        }
+      }
     });
+
+    const offWatchStatus = b.onWatchStatus ? b.onWatchStatus(setWatchStatus) : () => {};
+    const offWatchFile = b.onWatchFile
+      ? b.onWatchFile((filePath) => {
+          void addPathsRef.current([filePath]).then(() => {
+            showNotice(`Watch detected: ${basename(filePath)}`);
+            const s = settingsRef.current;
+            if (s.watchFolderAutoRun && !watchStatusRef.current.paused && !runningRef.current) {
+              window.setTimeout(() => {
+                if (!runningRef.current && itemsRef.current.some((i) => i.status === 'queued')) {
+                  void runAllRef.current();
+                }
+              }, 150);
+            }
+          });
+        })
+      : () => {};
 
     const offDownload = b.onEngineDownloadProgress((p) => {
       setDownloadProgress(p);
@@ -331,6 +374,8 @@ export default function App() {
       offDownload();
       offOnnxDownload();
       offFaceDownload();
+      offWatchStatus();
+      offWatchFile();
     };
   }, [hydrateItemAssets, loadImageUrl, refreshEngineExists, showNotice]);
 
@@ -402,6 +447,7 @@ export default function App() {
       setSelected((cur) => cur || fresh[0].id);
     }
   }, [loadImageUrl]);
+  addPathsRef.current = addPaths;
 
   const runAll = useCallback(async () => {
     const b = bridge();
@@ -451,6 +497,64 @@ export default function App() {
       jobs.map(({ thumb: _t, outThumb: _ot, ...job }) => job),
       s,
     );
+  }, [showNotice]);
+  runAllRef.current = runAll;
+
+  const handlePickWatchFolder = useCallback(async () => {
+    const b = bridge();
+    if (!b) return;
+    const picked = await b.pickFolder();
+    if (!picked) return;
+    const next = { ...settingsRef.current, watchFolderPath: picked };
+    save(next);
+    if (watchStatusRef.current.active && b.watchStart) {
+      try {
+        const st = await b.watchStart(picked, { outputDir: next.outputDir, ignoreExisting: true });
+        setWatchStatus(st);
+        showNotice(`Watching: ${basename(picked)}`);
+      } catch (err) {
+        showNotice(`Watch error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }, [save, showNotice]);
+
+  const handleToggleWatch = useCallback(async () => {
+    const b = bridge();
+    if (!b?.watchStart || !b?.watchStop) return;
+    if (watchStatusRef.current.active) {
+      const st = await b.watchStop();
+      setWatchStatus(st);
+      showNotice('Watch Folder stopped.');
+      return;
+    }
+    let folder = settingsRef.current.watchFolderPath;
+    if (!folder) {
+      const picked = await b.pickFolder();
+      if (!picked) return;
+      folder = picked;
+      save({ ...settingsRef.current, watchFolderPath: picked });
+    }
+    try {
+      const st = await b.watchStart(folder, { outputDir: settingsRef.current.outputDir, ignoreExisting: true });
+      setWatchStatus(st);
+      showNotice(`Watching: ${basename(folder)}`);
+    } catch (err) {
+      showNotice(`Watch error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [save, showNotice]);
+
+  const handleToggleWatchPause = useCallback(async () => {
+    const b = bridge();
+    if (!b?.watchPause || !b?.watchResume) return;
+    if (watchStatusRef.current.paused) {
+      const st = await b.watchResume();
+      setWatchStatus(st);
+      showNotice('Watch Folder resumed.');
+    } else {
+      const st = await b.watchPause();
+      setWatchStatus(st);
+      showNotice('Watch Folder paused.');
+    }
   }, [showNotice]);
 
   const handleDetectEngine = useCallback(async () => {
@@ -746,7 +850,12 @@ export default function App() {
           running={running}
           compact={compact}
           customOnnxModels={settings.customOnnxModels || []}
+          watchStatus={watchStatus}
+          watchFolderPath={settings.watchFolderPath}
           onSelect={setSelected}
+          onToggleWatch={() => void handleToggleWatch()}
+          onToggleWatchPause={() => void handleToggleWatchPause()}
+          onPickWatchFolder={() => void handlePickWatchFolder()}
           onReorder={(from, to) => setItems((prev) => reorderItems(prev, from, to))}
           onRemoveItem={(id) => {
             setItems((prev) => prev.filter((x) => x.id !== id));
@@ -1490,6 +1599,10 @@ export default function App() {
           settings={settings}
           engineExists={engineExists}
           running={running}
+          watchStatus={watchStatus}
+          onPickWatchFolder={() => void handlePickWatchFolder()}
+          onToggleWatch={() => void handleToggleWatch()}
+          onToggleWatchPause={() => void handleToggleWatchPause()}
           downloadProgress={downloadProgress}
           downloading={downloading}
           onnxModels={onnxModels}
