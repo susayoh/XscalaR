@@ -1129,7 +1129,7 @@ export default function App() {
             )}
           </div>
 
-          <div className={activeCfg.autoMode ? 'opacity-55 space-y-3' : 'space-y-3'}>
+          <div className={activeCfg.autoMode ? 'opacity-50 space-y-3' : 'space-y-3'}>
           <div>
             <div className={labelCls}>Engine</div>
             {activeEngine === 'onnx' ? (
@@ -1243,6 +1243,7 @@ export default function App() {
                 )}
               </div>
             )}
+          </div>
           </div>
 
           <div>
@@ -1458,7 +1459,7 @@ export default function App() {
             </div>
           )}
 
-          <div>
+          <div className={activeCfg.autoMode ? 'opacity-50' : ''}>
             <div className={labelCls}>Ensemble Blend</div>
             <label className="flex items-center gap-2 mt-1 cursor-pointer select-none">
               <input
@@ -1636,7 +1637,6 @@ export default function App() {
               />
               <span className="text-[11px] text-[#A6A29A]">Skip existing outputs</span>
             </label>
-          </div>
           </div>
           </div>
         </aside>

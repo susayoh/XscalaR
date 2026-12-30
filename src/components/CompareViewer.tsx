@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { computeComparisonExportLayout, formatBytes, sanitizeFilename } from '../lib/engine';
 import type { ImageStat } from '../lib/engine';
 
@@ -229,7 +229,8 @@ export function CompareViewer({
   const [zenBarVisible, setZenBarVisible] = useState(false);
   const zenHideTimerRef = useRef<number | null>(null);
 
-  // Flash the minimal toolbar briefly on entering Zen Mode so Exit is obvious, then auto-hide
+  // Flash the minimal toolbar briefly on entering Zen Mode so Exit is obvious, then auto-hide.
+  // Also re-fit smoothly if currently in fit mode.
   useEffect(() => {
     if (!zenMode) {
       setZenBarVisible(false);
@@ -591,8 +592,9 @@ export function CompareViewer({
     [viewport.h, viewport.w],
   );
 
-  // Main viewport canvas draw — full resolution when stationary!
-  useEffect(() => {
+  // Main viewport canvas draw — useLayoutEffect keeps canvas buffer, image, and labels
+  // locked in the exact same frame when resizing or toggling Full View (zero stretch/offset!).
+  useLayoutEffect(() => {
     if (isInteractingRef.current) return;
     paintCanvasAndOverlays(layout, split, false);
   }, [beforeNatural, afterNatural, layout, split, paintCanvasAndOverlays]);
