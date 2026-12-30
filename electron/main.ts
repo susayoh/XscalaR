@@ -846,6 +846,16 @@ app.whenReady().then(() => {
     writeJson(historyFile(), next);
     return next;
   });
+  ipcMain.handle('history:remove', (_e, target: { id?: string; index?: number }) => {
+    const existing = readArrayJson<HistoryEntry>(historyFile());
+    const next = target?.id
+      ? existing.filter((entry) => entry.id !== target.id)
+      : typeof target?.index === 'number' && target.index >= 0
+        ? existing.filter((_entry, idx) => idx !== target.index)
+        : existing;
+    writeJson(historyFile(), next);
+    return next;
+  });
   ipcMain.handle('history:clear', () => {
     writeJson(historyFile(), []);
     return [];

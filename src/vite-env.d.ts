@@ -82,6 +82,7 @@ export interface XscalarBridge {
   setQueue(jobs: Job[]): Promise<boolean>;
   getHistory(): Promise<HistoryEntry[]>;
   addHistory(e: HistoryEntry): Promise<HistoryEntry[]>;
+  removeHistory?(target: { id?: string; index?: number }): Promise<HistoryEntry[]>;
   clearHistory(): Promise<HistoryEntry[]>;
   pickExe(): Promise<string | null>;
   pickFiles(): Promise<string[]>;

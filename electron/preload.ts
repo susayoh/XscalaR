@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('xscalar', {
   setQueue: (jobs: unknown) => ipcRenderer.invoke('queue:set', jobs),
   getHistory: () => ipcRenderer.invoke('history:get'),
   addHistory: (e: unknown) => ipcRenderer.invoke('history:add', e),
+  removeHistory: (target: { id?: string; index?: number }) => ipcRenderer.invoke('history:remove', target),
   clearHistory: () => ipcRenderer.invoke('history:clear'),
   pickExe: () => ipcRenderer.invoke('pick:exe'),
   pickFiles: () => ipcRenderer.invoke('pick:files'),

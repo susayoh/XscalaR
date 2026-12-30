@@ -67,6 +67,22 @@ export default function App() {
   const [faceDownload, setFaceDownload] = useState<OnnxDownloadProgress | null>(null);
   const [editScope, setEditScope] = useState<'global' | 'item'>('global');
   const [notice, setNotice] = useState<string | null>(null);
+  const [logHeight, setLogHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('xscalar.logHeight'));
+      return Number.isFinite(saved) && saved >= 56 && saved <= 480 ? saved : 120;
+    } catch {
+      return 120;
+    }
+  });
+  const [logCollapsed, setLogCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('xscalar.logCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [resizingLog, setResizingLog] = useState(false);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -77,6 +93,38 @@ export default function App() {
   const persistTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
+  const logDragRef = useRef<{ startY: number; startH: number } | null>(null);
+
+  useEffect(() => {
+    if (!resizingLog) return;
+    const onMove = (e: PointerEvent) => {
+      if (!logDragRef.current) return;
+      const delta = logDragRef.current.startY - e.clientY;
+      const maxH = Math.max(180, Math.min(520, Math.round(window.innerHeight * 0.6)));
+      const next = Math.max(56, Math.min(maxH, Math.round(logDragRef.current.startH + delta)));
+      setLogHeight(next);
+      if (logCollapsed && next >= 56) setLogCollapsed(false);
+    };
+    const onUp = () => {
+      setResizingLog(false);
+      logDragRef.current = null;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [logCollapsed, resizingLog]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('xscalar.logHeight', String(logHeight));
+      localStorage.setItem('xscalar.logCollapsed', logCollapsed ? '1' : '0');
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }, [logCollapsed, logHeight]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -707,6 +755,18 @@ export default function App() {
             setSelected(null);
           }}
           onReopenHistory={handleReopenHistory}
+          onRemoveHistoryItem={(target) => {
+            const b = bridge();
+            if (b?.removeHistory) {
+              void b.removeHistory(target).then(setHistory);
+            } else {
+              setHistory((prev) =>
+                target.id
+                  ? prev.filter((e) => e.id !== target.id)
+                  : prev.filter((_e, idx) => idx !== target.index),
+              );
+            }
+          }}
           onClearHistory={() => void bridge()?.clearHistory().then(setHistory)}
         />
 
@@ -731,11 +791,43 @@ export default function App() {
             onOpenOutput={sel ? () => void bridge()?.openOutput(sel.output) : undefined}
           />
 
+          {/* Draggable splitter to resize Engine Log (double-click resets height) */}
           <div
-            className={`${compact ? 'h-20' : 'h-24'} shrink-0 border-t border-[#2A2824] bg-[#141311] overflow-y-auto px-3 py-1.5`}
+            role="separator"
+            aria-orientation="horizontal"
+            title="Drag to resize Engine Log (double-click to reset)"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              logDragRef.current = { startY: e.clientY, startH: logCollapsed ? 24 : logHeight };
+              setResizingLog(true);
+            }}
+            onDoubleClick={() => {
+              setLogCollapsed(false);
+              setLogHeight(120);
+            }}
+            className={`h-1.5 shrink-0 cursor-row-resize border-t border-[#2A2824] transition-colors ${
+              resizingLog ? 'bg-[#D97757]/60' : 'bg-[#181715] hover:bg-[#D97757]/40'
+            }`}
+          />
+
+          <div
+            style={{ height: logCollapsed ? 26 : logHeight }}
+            className="shrink-0 bg-[#141311] flex flex-col min-h-0"
           >
-            <div className="flex items-center justify-between mb-0.5">
-              <span className="text-[9px] font-mono uppercase tracking-wider text-[#6E6A63]">Engine Log</span>
+            <div className="flex items-center justify-between px-3 py-1 shrink-0 border-b border-[#2A2824]/50">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLogCollapsed((c) => !c)}
+                  className="text-[9px] font-mono uppercase tracking-wider text-[#6E6A63] hover:text-[#ECEAE4] cursor-pointer"
+                  title={logCollapsed ? 'Expand Engine Log' : 'Collapse Engine Log'}
+                >
+                  {logCollapsed ? '▸' : '▾'} Engine Log
+                </button>
+                {!!log.length && (
+                  <span className="text-[9px] font-mono text-[#6E6A63]/70">({log.length})</span>
+                )}
+              </div>
               {!!log.length && (
                 <button
                   onClick={() => setLog([])}
@@ -745,13 +837,17 @@ export default function App() {
                 </button>
               )}
             </div>
-            {!log.length && <div className="text-[10px] font-mono text-[#6E6A63]">Idle.</div>}
-            {log.slice(-80).map((l, i) => (
-              <div key={i} className="text-[10px] font-mono text-[#A6A29A] whitespace-pre-wrap break-all leading-tight">
-                {l}
+            {!logCollapsed && (
+              <div className="flex-1 overflow-y-auto px-3 py-1.5 min-h-0">
+                {!log.length && <div className="text-[10px] font-mono text-[#6E6A63]">Idle.</div>}
+                {log.slice(-200).map((l, i) => (
+                  <div key={i} className="text-[10px] font-mono text-[#A6A29A] whitespace-pre-wrap break-all leading-tight">
+                    {l}
+                  </div>
+                ))}
+                <div ref={logEndRef} />
               </div>
-            ))}
-            <div ref={logEndRef} />
+            )}
           </div>
         </main>
 

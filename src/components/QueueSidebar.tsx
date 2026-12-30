@@ -24,6 +24,7 @@ interface QueueSidebarProps {
   onRemoveDone: () => void;
   onClearQueue: () => void;
   onReopenHistory: (entry: HistoryEntry) => void;
+  onRemoveHistoryItem: (target: { id?: string; index: number }) => void;
   onClearHistory: () => void;
 }
 
@@ -53,6 +54,7 @@ export function QueueSidebar({
   onRemoveDone,
   onClearQueue,
   onReopenHistory,
+  onRemoveHistoryItem,
   onClearHistory,
 }: QueueSidebarProps) {
   const [tab, setTab] = useState<'queue' | 'recent'>('queue');
@@ -321,21 +323,42 @@ export function QueueSidebar({
             {history.map((h, i) => {
               const hasItems = Boolean(h.items && h.items.length > 0);
               return (
-                <button
+                <div
                   key={h.id || `${h.at}-${i}`}
-                  disabled={!hasItems}
+                  role={hasItems ? 'button' : undefined}
+                  tabIndex={hasItems ? 0 : -1}
                   onClick={() => hasItems && onReopenHistory(h)}
-                  className={`w-full text-left rounded-md border border-[#312F2B] bg-[#22211E] hover:bg-[#2C2A26] transition-colors ${
+                  onKeyDown={(e) => {
+                    if (hasItems && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      onReopenHistory(h);
+                    }
+                  }}
+                  className={`group w-full text-left rounded-md border border-[#312F2B] bg-[#22211E] hover:bg-[#2C2A26] transition-colors ${
                     compact ? 'p-1.5' : 'p-2'
                   } ${hasItems ? 'cursor-pointer' : 'opacity-60 cursor-default'}`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-mono text-[#ECEAE4]">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-mono text-[#ECEAE4] truncate">
                       {h.count} image{h.count === 1 ? '' : 's'} · x{h.scale}
                     </span>
-                    {hasItems && (
-                      <span className="text-[10px] font-mono text-[#D97757]">Re-open</span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {hasItems && (
+                        <span className="text-[10px] font-mono text-[#D97757]">Re-open</span>
+                      )}
+                      <button
+                        type="button"
+                        title="Delete this run from history"
+                        aria-label="Delete run from history"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveHistoryItem({ id: h.id, index: i });
+                        }}
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-[11px] leading-none px-1 py-0.5 rounded text-[#A6A29A] hover:text-rose-300 hover:bg-rose-500/15 transition-opacity cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
                   </div>
                   <div className="text-[10px] font-mono text-[#A6A29A] truncate mt-0.5">
                     {h.model}{h.format ? ` · ${h.format}` : ''}
@@ -350,7 +373,7 @@ export function QueueSidebar({
                       </span>
                     )}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
