@@ -45,13 +45,35 @@ interface ViewerLayout {
   stageRect?: Rect;
 }
 
+interface DecodedEntry {
+  source: DecodedSource;
+  width: number;
+  height: number;
+  preview: DecodedSource;
+  previewW: number;
+  previewH: number;
+}
+
+const PREVIEW_MAX_EDGE = 2048;
+
+function closeDecoded(entry?: DecodedEntry | null) {
+  if (!entry || typeof ImageBitmap === 'undefined') return;
+  if (entry.preview && entry.preview !== entry.source && entry.preview instanceof ImageBitmap) {
+    entry.preview.close();
+  }
+  if (entry.source instanceof ImageBitmap) {
+    entry.source.close();
+  }
+}
+
 function drawCroppedBitmap(
   ctx: CanvasRenderingContext2D,
-  dec: { source: DecodedSource; width: number; height: number },
+  dec: DecodedEntry,
   dest: Rect,
   viewW: number,
   viewH: number,
   dpr: number,
+  interactive: boolean,
   clipRightCssX?: number,
 ) {
   const clipMaxX = clipRightCssX != null ? Math.min(viewW, clipRightCssX) : viewW;
@@ -63,12 +85,18 @@ function drawCroppedBitmap(
   const visH = visBottom - visTop;
   if (visW <= 0 || visH <= 0 || dest.w <= 0 || dest.h <= 0) return;
 
-  // Map ONLY the visible viewport rectangle directly back to full-resolution source pixels.
-  // This avoids Chromium's huge GPU compositor layers (eliminates black boxes & blurry down-cached textures).
-  const sx = ((visLeft - dest.x) / dest.w) * dec.width;
-  const sy = ((visTop - dest.y) / dest.h) * dec.height;
-  const sw = (visW / dest.w) * dec.width;
-  const sh = (visH / dest.h) * dec.height;
+  // During active drag/pan, draw from the GPU-friendly <=2048px mipmap when zoomed out
+  // so 65MP images pan at native 60-144 FPS; on pointerup we swap back to full-res!
+  const usePreview =
+    interactive && dec.preview !== dec.source && dest.w * dpr <= dec.previewW * 1.25;
+  const bmp = usePreview ? dec.preview : dec.source;
+  const srcW = usePreview ? dec.previewW : dec.width;
+  const srcH = usePreview ? dec.previewH : dec.height;
+
+  const sx = ((visLeft - dest.x) / dest.w) * srcW;
+  const sy = ((visTop - dest.y) / dest.h) * srcH;
+  const sw = (visW / dest.w) * srcW;
+  const sh = (visH / dest.h) * srcH;
 
   const dx = visLeft * dpr;
   const dy = visTop * dpr;
@@ -76,14 +104,14 @@ function drawCroppedBitmap(
   const dh = visH * dpr;
 
   const magRatio = dw / Math.max(1e-6, sw);
-  ctx.imageSmoothingEnabled = magRatio < 2;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(dec.source, sx, sy, sw, sh, dx, dy, dw, dh);
+  ctx.imageSmoothingEnabled = magRatio < 1.5;
+  ctx.imageSmoothingQuality = interactive ? 'low' : 'high';
+  ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
 async function preloadAndDetectAlpha(
   src: string,
-): Promise<{ source: DecodedSource; width: number; height: number; hasAlpha: boolean } | null> {
+): Promise<(DecodedEntry & { hasAlpha: boolean }) | null> {
   if (!src) return null;
   try {
     const img = new Image();
@@ -122,19 +150,41 @@ async function preloadAndDetectAlpha(
       }
     }
 
+    // Build a fast <=2048px display mipmap so dragging/panning huge upscaled images stays 60-144 FPS
+    let preview: DecodedSource = source;
+    let previewW = width;
+    let previewH = height;
+    const maxEdge = Math.max(width, height);
+    if (maxEdge > PREVIEW_MAX_EDGE && typeof createImageBitmap === 'function') {
+      const pScale = PREVIEW_MAX_EDGE / maxEdge;
+      const pw = Math.max(1, Math.round(width * pScale));
+      const ph = Math.max(1, Math.round(height * pScale));
+      try {
+        preview = await createImageBitmap(source, {
+          resizeWidth: pw,
+          resizeHeight: ph,
+          resizeQuality: 'high',
+        });
+        previewW = pw;
+        previewH = ph;
+      } catch {
+        preview = source;
+      }
+    }
+
     let hasAlpha = false;
     if (!/^data:image\/jpe?g/i.test(src) && !/\.jpe?g(?:[&?]|$)/i.test(decodeURIComponent(src))) {
       try {
         const maxSide = 256;
-        const s = Math.min(1, maxSide / Math.max(1, width, height));
-        const cw = Math.max(1, Math.round(width * s));
-        const ch = Math.max(1, Math.round(height * s));
+        const s = Math.min(1, maxSide / Math.max(1, previewW, previewH));
+        const cw = Math.max(1, Math.round(previewW * s));
+        const ch = Math.max(1, Math.round(previewH * s));
         const c = document.createElement('canvas');
         c.width = cw;
         c.height = ch;
         const ctx = c.getContext('2d', { willReadFrequently: true });
         if (ctx) {
-          ctx.drawImage(source, 0, 0, cw, ch);
+          ctx.drawImage(preview, 0, 0, cw, ch);
           const data = ctx.getImageData(0, 0, cw, ch).data;
           for (let i = 3; i < data.length; i += 4) {
             if (data[i] < 255) {
@@ -148,7 +198,7 @@ async function preloadAndDetectAlpha(
       }
     }
 
-    return { source, width, height, hasAlpha };
+    return { source, width, height, preview, previewW, previewH, hasAlpha };
   } catch {
     return null;
   }
@@ -230,12 +280,18 @@ export function CompareViewer({
   const loupeBadgeRef = useRef<HTMLDivElement>(null);
   const loupeBeforeLblRef = useRef<HTMLSpanElement>(null);
   const loupeAfterLblRef = useRef<HTMLSpanElement>(null);
+  const singleLabelRef = useRef<HTMLSpanElement>(null);
+  const sbsBeforeLabelRef = useRef<HTMLDivElement>(null);
+  const sbsAfterLabelRef = useRef<HTMLDivElement>(null);
+  const splitHandleRef = useRef<HTMLButtonElement>(null);
 
-  const beforeDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
-  const afterDecodedRef = useRef<{ source: DecodedSource; width: number; height: number } | null>(null);
+  const beforeDecodedRef = useRef<DecodedEntry | null>(null);
+  const afterDecodedRef = useRef<DecodedEntry | null>(null);
   const beforeAlphaRef = useRef(false);
   const afterAlphaRef = useRef(false);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const isInteractingRef = useRef(false);
   const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
@@ -268,14 +324,14 @@ export function CompareViewer({
     setAfterNatural(null);
   }, [beforeSrc, afterSrc]);
 
-  // Decode before/after into full-resolution ImageBitmaps for direct viewport canvas rendering + instant loupe
+  // Decode before/after into full-resolution ImageBitmaps + fast <=2048px preview mipmaps
   useEffect(() => {
     let cancelled = false;
-    const prev = beforeDecodedRef.current?.source;
+    const prev = beforeDecodedRef.current;
     beforeDecodedRef.current = null;
     beforeAlphaRef.current = false;
     if (!beforeSrc) {
-      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      closeDecoded(prev);
       setLoadingBefore(false);
       setHasTransparency(afterAlphaRef.current);
       return;
@@ -283,13 +339,20 @@ export function CompareViewer({
     setLoadingBefore(true);
     void preloadAndDetectAlpha(beforeSrc).then((res) => {
       if (cancelled) {
-        if (res?.source && typeof ImageBitmap !== 'undefined' && res.source instanceof ImageBitmap) res.source.close();
+        closeDecoded(res);
         return;
       }
-      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      closeDecoded(prev);
       setLoadingBefore(false);
       if (res) {
-        beforeDecodedRef.current = { source: res.source, width: res.width, height: res.height };
+        beforeDecodedRef.current = {
+          source: res.source,
+          width: res.width,
+          height: res.height,
+          preview: res.preview,
+          previewW: res.previewW,
+          previewH: res.previewH,
+        };
         beforeAlphaRef.current = res.hasAlpha;
         setBeforeNatural({ w: res.width, h: res.height });
         setHasTransparency(beforeAlphaRef.current || afterAlphaRef.current);
@@ -302,11 +365,11 @@ export function CompareViewer({
 
   useEffect(() => {
     let cancelled = false;
-    const prev = afterDecodedRef.current?.source;
+    const prev = afterDecodedRef.current;
     afterDecodedRef.current = null;
     afterAlphaRef.current = false;
     if (!afterSrc) {
-      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      closeDecoded(prev);
       setLoadingAfter(false);
       setHasTransparency(beforeAlphaRef.current);
       return;
@@ -314,13 +377,20 @@ export function CompareViewer({
     setLoadingAfter(true);
     void preloadAndDetectAlpha(afterSrc).then((res) => {
       if (cancelled) {
-        if (res?.source && typeof ImageBitmap !== 'undefined' && res.source instanceof ImageBitmap) res.source.close();
+        closeDecoded(res);
         return;
       }
-      if (prev && typeof ImageBitmap !== 'undefined' && prev instanceof ImageBitmap) prev.close();
+      closeDecoded(prev);
       setLoadingAfter(false);
       if (res) {
-        afterDecodedRef.current = { source: res.source, width: res.width, height: res.height };
+        afterDecodedRef.current = {
+          source: res.source,
+          width: res.width,
+          height: res.height,
+          preview: res.preview,
+          previewW: res.previewW,
+          previewH: res.previewH,
+        };
         afterAlphaRef.current = res.hasAlpha;
         setAfterNatural({ w: res.width, h: res.height });
         setHasTransparency(beforeAlphaRef.current || afterAlphaRef.current);
@@ -334,10 +404,9 @@ export function CompareViewer({
   // Cleanup ImageBitmaps on unmount
   useEffect(() => {
     return () => {
-      const b = beforeDecodedRef.current?.source;
-      const a = afterDecodedRef.current?.source;
-      if (b && typeof ImageBitmap !== 'undefined' && b instanceof ImageBitmap) b.close();
-      if (a && typeof ImageBitmap !== 'undefined' && a instanceof ImageBitmap) a.close();
+      if (dragRafRef.current != null) cancelAnimationFrame(dragRafRef.current);
+      closeDecoded(beforeDecodedRef.current);
+      closeDecoded(afterDecodedRef.current);
       beforeDecodedRef.current = null;
       afterDecodedRef.current = null;
     };
@@ -372,108 +441,140 @@ export function CompareViewer({
   fitScaleRef.current = fitScale;
 
   // Exact screen-space rectangles inside containerRef (CSS px)
-  const computeLayout = useCallback((): ViewerLayout => {
-    if (!beforeSrc) return { mode: 'empty' };
-    const cx = viewport.w / 2 + pan.x;
-    const cy = viewport.h / 2 + pan.y;
+  const computeLayoutFor = useCallback(
+    (curPan: { x: number; y: number }): ViewerLayout => {
+      if (!beforeSrc) return { mode: 'empty' };
+      const cx = viewport.w / 2 + curPan.x;
+      const cy = viewport.h / 2 + curPan.y;
 
-    if (!afterSrc) {
-      const w = baseBeforeW * effectiveZoom;
+      if (!afterSrc) {
+        const w = baseBeforeW * effectiveZoom;
+        const h = baseH * effectiveZoom;
+        return { mode: 'before-only', beforeRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
+      }
+
+      if (sideBySide) {
+        const bw = baseBeforeW * effectiveZoom;
+        const aw = baseAfterW * effectiveZoom;
+        const h = baseH * effectiveZoom;
+        const totalW = bw + SBS_GAP_PX + aw;
+        const startX = cx - totalW / 2;
+        return {
+          mode: 'sbs',
+          beforeRect: { x: startX, y: cy - h / 2, w: bw, h },
+          afterRect: { x: startX + bw + SBS_GAP_PX, y: cy - h / 2, w: aw, h },
+        };
+      }
+
+      const w = baseAfterW * effectiveZoom;
       const h = baseH * effectiveZoom;
-      return { mode: 'before-only', beforeRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
-    }
+      return { mode: 'slider', stageRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
+    },
+    [afterSrc, baseAfterW, baseBeforeW, baseH, beforeSrc, effectiveZoom, sideBySide, viewport.h, viewport.w],
+  );
 
-    if (sideBySide) {
-      const bw = baseBeforeW * effectiveZoom;
-      const aw = baseAfterW * effectiveZoom;
-      const h = baseH * effectiveZoom;
-      const totalW = bw + SBS_GAP_PX + aw;
-      const startX = cx - totalW / 2;
-      return {
-        mode: 'sbs',
-        beforeRect: { x: startX, y: cy - h / 2, w: bw, h },
-        afterRect: { x: startX + bw + SBS_GAP_PX, y: cy - h / 2, w: aw, h },
-      };
-    }
-
-    const w = baseAfterW * effectiveZoom;
-    const h = baseH * effectiveZoom;
-    return { mode: 'slider', stageRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
-  }, [afterSrc, baseAfterW, baseBeforeW, baseH, beforeSrc, effectiveZoom, pan.x, pan.y, sideBySide, viewport.h, viewport.w]);
-
-  const layout = computeLayout();
+  const layout = computeLayoutFor(pan);
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
 
-  // Main viewport canvas draw — always crisp, zero GPU tile eviction, zero black boxes!
-  useEffect(() => {
-    const canvas = mainCanvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const pw = Math.max(1, Math.round(viewport.w * dpr));
-    const ph = Math.max(1, Math.round(viewport.h * dpr));
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.clearRect(0, 0, pw, ph);
-
-    const beforeDec = beforeDecodedRef.current;
-    const afterDec = afterDecodedRef.current;
-
-    const strokeRectCss = (r: Rect, color: string, lineWidth = 1) => {
-      ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth * dpr;
-      ctx.strokeRect(
-        Math.round(r.x * dpr) + 0.5,
-        Math.round(r.y * dpr) + 0.5,
-        Math.round(r.w * dpr),
-        Math.round(r.h * dpr),
-      );
-      ctx.restore();
-    };
-
-    if (layout.mode === 'before-only' && layout.beforeRect && beforeDec) {
-      drawCroppedBitmap(ctx, beforeDec, layout.beforeRect, viewport.w, viewport.h, dpr);
-      strokeRectCss(layout.beforeRect, '#312F2B', 1);
-    } else if (layout.mode === 'sbs' && layout.beforeRect && layout.afterRect) {
-      if (beforeDec) {
-        drawCroppedBitmap(ctx, beforeDec, layout.beforeRect, viewport.w, viewport.h, dpr);
+  const paintCanvasAndOverlays = useCallback(
+    (curLayout: ViewerLayout, curSplit: number, interactive: boolean) => {
+      const canvas = mainCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pw = Math.max(1, Math.round(viewport.w * dpr));
+      const ph = Math.max(1, Math.round(viewport.h * dpr));
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
       }
-      strokeRectCss(layout.beforeRect, '#312F2B', 1);
-      if (afterDec) {
-        drawCroppedBitmap(ctx, afterDec, layout.afterRect, viewport.w, viewport.h, dpr);
-      }
-      strokeRectCss(layout.afterRect, 'rgba(217, 119, 87, 0.55)', 1);
-    } else if (layout.mode === 'slider' && layout.stageRect) {
-      const r = layout.stageRect;
-      const splitX = r.x + (split / 100) * r.w;
-      if (afterDec) {
-        drawCroppedBitmap(ctx, afterDec, r, viewport.w, viewport.h, dpr);
-      }
-      if (beforeDec && split > 0) {
-        drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, splitX);
-      }
-      strokeRectCss(r, '#312F2B', 1);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-      // Crisp 2px terracotta split line (drawn in screen pixels — always sharp at any zoom!)
-      if (splitX >= -2 && splitX <= viewport.w + 2) {
-        const lineW = Math.max(2, Math.round(2 * dpr));
-        const top = Math.max(0, r.y) * dpr;
-        const bottom = Math.min(viewport.h, r.y + r.h) * dpr;
-        if (bottom > top) {
-          ctx.fillStyle = 'rgba(0,0,0,0.45)';
-          ctx.fillRect(Math.round(splitX * dpr - lineW / 2 - dpr), top, lineW + dpr * 2, bottom - top);
-          ctx.fillStyle = '#D97757';
-          ctx.fillRect(Math.round(splitX * dpr - lineW / 2), top, lineW, bottom - top);
+      ctx.clearRect(0, 0, pw, ph);
+
+      const beforeDec = beforeDecodedRef.current;
+      const afterDec = afterDecodedRef.current;
+
+      const strokeRectCss = (r: Rect, color: string, lineWidth = 1) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth * dpr;
+        ctx.strokeRect(
+          Math.round(r.x * dpr) + 0.5,
+          Math.round(r.y * dpr) + 0.5,
+          Math.round(r.w * dpr),
+          Math.round(r.h * dpr),
+        );
+        ctx.restore();
+      };
+
+      if (curLayout.mode === 'before-only' && curLayout.beforeRect) {
+        if (beforeDec) {
+          drawCroppedBitmap(ctx, beforeDec, curLayout.beforeRect, viewport.w, viewport.h, dpr, interactive);
+        }
+        strokeRectCss(curLayout.beforeRect, '#312F2B', 1);
+        if (singleLabelRef.current) {
+          const r = curLayout.beforeRect;
+          singleLabelRef.current.style.left = `${Math.max(40, Math.min(viewport.w - 40, r.x + r.w / 2))}px`;
+          singleLabelRef.current.style.top = `${Math.min(viewport.h - 28, r.y + r.h + 8)}px`;
+        }
+      } else if (curLayout.mode === 'sbs' && curLayout.beforeRect && curLayout.afterRect) {
+        if (beforeDec) {
+          drawCroppedBitmap(ctx, beforeDec, curLayout.beforeRect, viewport.w, viewport.h, dpr, interactive);
+        }
+        strokeRectCss(curLayout.beforeRect, '#312F2B', 1);
+        if (afterDec) {
+          drawCroppedBitmap(ctx, afterDec, curLayout.afterRect, viewport.w, viewport.h, dpr, interactive);
+        }
+        strokeRectCss(curLayout.afterRect, 'rgba(217, 119, 87, 0.55)', 1);
+        if (sbsBeforeLabelRef.current) {
+          sbsBeforeLabelRef.current.style.left = `${curLayout.beforeRect.x + curLayout.beforeRect.w / 2}px`;
+          sbsBeforeLabelRef.current.style.top = `${Math.max(8, curLayout.beforeRect.y - 26)}px`;
+        }
+        if (sbsAfterLabelRef.current) {
+          sbsAfterLabelRef.current.style.left = `${curLayout.afterRect.x + curLayout.afterRect.w / 2}px`;
+          sbsAfterLabelRef.current.style.top = `${Math.max(8, curLayout.afterRect.y - 26)}px`;
+        }
+      } else if (curLayout.mode === 'slider' && curLayout.stageRect) {
+        const r = curLayout.stageRect;
+        const splitX = r.x + (curSplit / 100) * r.w;
+        if (afterDec) {
+          drawCroppedBitmap(ctx, afterDec, r, viewport.w, viewport.h, dpr, interactive);
+        }
+        if (beforeDec && curSplit > 0) {
+          drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, interactive, splitX);
+        }
+        strokeRectCss(r, '#312F2B', 1);
+
+        if (splitX >= -2 && splitX <= viewport.w + 2) {
+          const lineW = Math.max(2, Math.round(2 * dpr));
+          const top = Math.max(0, r.y) * dpr;
+          const bottom = Math.min(viewport.h, r.y + r.h) * dpr;
+          if (bottom > top) {
+            ctx.fillStyle = 'rgba(0,0,0,0.45)';
+            ctx.fillRect(Math.round(splitX * dpr - lineW / 2 - dpr), top, lineW + dpr * 2, bottom - top);
+            ctx.fillStyle = '#D97757';
+            ctx.fillRect(Math.round(splitX * dpr - lineW / 2), top, lineW, bottom - top);
+          }
+        }
+        if (splitHandleRef.current) {
+          const visible = splitX >= -14 && splitX <= viewport.w + 14;
+          splitHandleRef.current.style.opacity = visible ? '1' : '0';
+          splitHandleRef.current.style.pointerEvents = visible ? 'auto' : 'none';
+          splitHandleRef.current.style.left = `${splitX}px`;
+          splitHandleRef.current.style.top = `${Math.max(18, Math.min(viewport.h - 18, r.y + r.h / 2))}px`;
         }
       }
-    }
-  }, [beforeNatural, afterNatural, layout, split, viewport.w, viewport.h]);
+    },
+    [viewport.h, viewport.w],
+  );
+
+  // Main viewport canvas draw — full resolution when stationary!
+  useEffect(() => {
+    if (isInteractingRef.current) return;
+    paintCanvasAndOverlays(layout, split, false);
+  }, [beforeNatural, afterNatural, layout, split, paintCanvasAndOverlays]);
 
   // Instant canvas-based loupe rendering (imperative, zero React re-render per pointermove!)
   const hideLoupe = useCallback(() => {
@@ -714,47 +815,83 @@ export function CompareViewer({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [afterSrc, beforeSrc, hideLoupe, loupeEnabled, sideBySide]);
 
-  const updateSplitFromClientX = useCallback((clientX: number) => {
+  const updateSplitFromClientX = useCallback((clientX: number): number | null => {
     const containerRect = containerRef.current?.getBoundingClientRect();
     const stageRect = layoutRef.current.stageRect;
-    if (!containerRect || !stageRect || stageRect.w <= 0) return;
+    if (!containerRect || !stageRect || stageRect.w <= 0) return null;
     const lx = clientX - containerRect.left;
-    const pct = ((lx - stageRect.x) / stageRect.w) * 100;
-    setSplit(Math.max(0, Math.min(100, pct)));
+    const pct = Math.max(0, Math.min(100, ((lx - stageRect.x) / stageRect.w) * 100));
+    splitRef.current = pct;
+    return pct;
   }, []);
 
   useEffect(() => {
     if (!isDraggingSplit && !isPanning) return;
+    isInteractingRef.current = true;
+    let latestClientX = 0;
+    let latestClientY = 0;
+
+    const scheduleFrame = () => {
+      if (dragRafRef.current != null) return;
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        const curLayout = computeLayoutFor(panRef.current);
+        layoutRef.current = curLayout;
+        paintCanvasAndOverlays(curLayout, splitRef.current, true);
+        if (loupeEnabled) drawLoupeAt(latestClientX, latestClientY);
+      });
+    };
+
     const onMove = (e: PointerEvent) => {
+      latestClientX = e.clientX;
+      latestClientY = e.clientY;
       if (isDraggingSplit) {
         updateSplitFromClientX(e.clientX);
       } else if (isPanning && panStartRef.current) {
-        setPan({
+        panRef.current = {
           x: panStartRef.current.px + (e.clientX - panStartRef.current.x),
           y: panStartRef.current.py + (e.clientY - panStartRef.current.y),
-        });
+        };
       }
-      if (loupeEnabled) drawLoupeAt(e.clientX, e.clientY);
+      scheduleFrame();
     };
+
     const onUp = () => {
+      if (dragRafRef.current != null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      isInteractingRef.current = false;
+      const finalLayout = computeLayoutFor(panRef.current);
+      layoutRef.current = finalLayout;
+      // Immediately re-render crisp full-resolution bitmap on release
+      paintCanvasAndOverlays(finalLayout, splitRef.current, false);
+      if (isPanning) setPan(panRef.current);
+      if (isDraggingSplit) setSplit(splitRef.current);
       setIsDraggingSplit(false);
       setIsPanning(false);
       panStartRef.current = null;
     };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     return () => {
+      if (dragRafRef.current != null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      isInteractingRef.current = false;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [drawLoupeAt, isDraggingSplit, isPanning, loupeEnabled, updateSplitFromClientX]);
+  }, [computeLayoutFor, drawLoupeAt, isDraggingSplit, isPanning, loupeEnabled, paintCanvasAndOverlays, updateSplitFromClientX]);
 
   const beginPan = (e: React.PointerEvent) => {
     if (!beforeSrc) return;
     if (e.button !== 0 && e.button !== 1) return;
     e.preventDefault();
+    panStartRef.current = { x: e.clientX, y: e.clientY, px: panRef.current.x, py: panRef.current.y };
     setIsPanning(true);
-    panStartRef.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
   };
 
   // Slider moves ONLY by dragging the center handle — dragging anywhere else pans the image!
@@ -1144,6 +1281,7 @@ export function CompareViewer({
         {/* Single-image label */}
         {layout.mode === 'before-only' && layout.beforeRect && beforeDim && (
           <span
+            ref={singleLabelRef}
             style={{
               left: Math.max(40, Math.min(viewport.w - 40, layout.beforeRect.x + layout.beforeRect.w / 2)),
               top: Math.min(viewport.h - 28, layout.beforeRect.y + layout.beforeRect.h + 8),
@@ -1159,6 +1297,7 @@ export function CompareViewer({
         {layout.mode === 'sbs' && layout.beforeRect && layout.afterRect && (
           <>
             <div
+              ref={sbsBeforeLabelRef}
               style={{
                 left: layout.beforeRect.x + layout.beforeRect.w / 2,
                 top: Math.max(8, layout.beforeRect.y - 26),
@@ -1170,6 +1309,7 @@ export function CompareViewer({
               {beforeDim && <span className="text-[#A6A29A]">{beforeDim}</span>}
             </div>
             <div
+              ref={sbsAfterLabelRef}
               style={{
                 left: layout.afterRect.x + layout.afterRect.w / 2,
                 top: Math.max(8, layout.afterRect.y - 26),
@@ -1184,22 +1324,23 @@ export function CompareViewer({
         )}
 
         {/* Slider center handle — native screen resolution, moves ONLY when dragged directly */}
-        {splitHandlePos &&
-          splitHandlePos.x >= -14 &&
-          splitHandlePos.x <= viewport.w + 14 && (
-            <button
-              type="button"
-              aria-label="Before and after split slider"
-              onPointerDown={onHandlePointerDown}
-              onDoubleClick={(e) => e.stopPropagation()}
-              style={{
-                left: splitHandlePos.x,
-                top: Math.max(18, Math.min(viewport.h - 18, splitHandlePos.y)),
-                transform: 'translate(-50%, -50%)',
-              }}
-              className="absolute z-20 w-5 h-5 rounded-full bg-[#D97757] border-2 border-[#141311] ring-1 ring-[#ECEAE4]/70 shadow-lg cursor-ew-resize hover:bg-[#E28769] transition-colors"
-            />
-          )}
+        {layout.mode === 'slider' && splitHandlePos && (
+          <button
+            ref={splitHandleRef}
+            type="button"
+            aria-label="Before and after split slider"
+            onPointerDown={onHandlePointerDown}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{
+              left: splitHandlePos.x,
+              top: Math.max(18, Math.min(viewport.h - 18, splitHandlePos.y)),
+              transform: 'translate(-50%, -50%)',
+              opacity: splitHandlePos.x >= -14 && splitHandlePos.x <= viewport.w + 14 ? 1 : 0,
+              pointerEvents: splitHandlePos.x >= -14 && splitHandlePos.x <= viewport.w + 14 ? 'auto' : 'none',
+            }}
+            className="absolute z-20 w-5 h-5 rounded-full bg-[#D97757] border-2 border-[#141311] ring-1 ring-[#ECEAE4]/70 shadow-lg cursor-ew-resize hover:bg-[#E28769]"
+          />
+        )}
 
         {/* Permanently mounted circular canvas loupe (instant <10ms show, zero crosshair!) */}
         <div
