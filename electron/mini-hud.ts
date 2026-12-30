@@ -24,23 +24,21 @@ const HUD_HTML = `<!DOCTYPE html>
   html, body {
     width: 100%;
     height: 100%;
-    background: transparent;
+    background: #181715;
     overflow: hidden;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   }
   .card {
     width: 100%;
     height: 100%;
-    background: rgba(24, 23, 21, 0.96);
+    background: #181715;
     border: 1px solid #3A3630;
-    border-radius: 12px;
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     color: #ECEAE4;
     -webkit-app-region: drag;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
   .top {
     display: flex;
@@ -62,11 +60,6 @@ const HUD_HTML = `<!DOCTYPE html>
     border-radius: 50%;
     background: #D97757;
     flex-shrink: 0;
-    animation: pulse 1.4s ease-in-out infinite;
-  }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.35; }
   }
   .count {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -138,7 +131,6 @@ const HUD_HTML = `<!DOCTYPE html>
     width: 0%;
     background: linear-gradient(90deg, #C45B3A, #D97757, #E5A93C);
     border-radius: 999px;
-    transition: width 0.2s ease-out;
   }
   .sub {
     display: flex;
@@ -229,6 +221,12 @@ export class MiniProgressHud {
     return Boolean(this.win && !this.win.isDestroyed() && this.win.isVisible());
   }
 
+  private savePosition(): void {
+    if (!this.win || this.win.isDestroyed()) return;
+    const [px, py] = this.win.getPosition();
+    this.lastPosition = { x: px, y: py };
+  }
+
   private ensureWindow(): BrowserWindow {
     if (this.win && !this.win.isDestroyed()) return this.win;
 
@@ -236,13 +234,18 @@ export class MiniProgressHud {
     const x = this.lastPosition?.x ?? area.x + area.width - HUD_WIDTH - 16;
     const y = this.lastPosition?.y ?? area.y + area.height - HUD_HEIGHT - 16;
 
+    // Opaque native window + DWM roundedCorners/hasShadow avoids Electron's sluggish
+    // per-frame software alpha compositing when dragging transparent windows on Windows.
     this.win = new BrowserWindow({
       width: HUD_WIDTH,
       height: HUD_HEIGHT,
       x,
       y,
       frame: false,
-      transparent: true,
+      transparent: false,
+      backgroundColor: '#181715',
+      hasShadow: true,
+      roundedCorners: true,
       resizable: false,
       maximizable: false,
       minimizable: false,
@@ -259,11 +262,8 @@ export class MiniProgressHud {
     this.win.setAlwaysOnTop(true, 'floating');
     this.win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
-    this.win.on('move', () => {
-      if (!this.win || this.win.isDestroyed()) return;
-      const [px, py] = this.win.getPosition();
-      this.lastPosition = { x: px, y: py };
-    });
+    // 'moved' fires once after drag completes instead of every pixel during drag
+    this.win.on('moved', () => this.savePosition());
 
     this.win.on('closed', () => {
       this.win = null;
@@ -310,6 +310,7 @@ export class MiniProgressHud {
 
   hide(): void {
     if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+      this.savePosition();
       this.win.hide();
     }
   }
