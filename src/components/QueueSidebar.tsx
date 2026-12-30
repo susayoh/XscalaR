@@ -242,10 +242,11 @@ export function QueueSidebar({
                             title="This image uses custom per-image settings"
                           >
                             custom
-                            {it.configOverride?.model
+                            {it.configOverride?.autoMode ? ' · auto' : ''}
+                            {!it.configOverride?.autoMode && it.configOverride?.model
                               ? ` · ${engineForModel(it.configOverride.model, customOnnxModels).toUpperCase()} · ${it.configOverride.model}`
                               : ''}
-                            {it.configOverride?.ensembleEnabled ? ' · +blend' : ''}
+                            {!it.configOverride?.autoMode && it.configOverride?.ensembleEnabled ? ' · +blend' : ''}
                             {it.configOverride?.faceRestore ? ' · +face' : ''}
                           </span>
                         </div>
@@ -297,6 +298,29 @@ export function QueueSidebar({
                     >
                       Resume failed tiles{it.failedTileIndex != null ? ` (from #${it.failedTileIndex + 1})` : ''}
                     </button>
+                  )}
+
+                  {it.status === 'done' && it.qualityScore && (
+                    <div
+                      className="mt-1 flex items-center justify-between gap-1 text-[9px] font-mono"
+                      title={`${it.autoSummary || 'Auto Mode'}\nSharpness: ${it.qualityScore.sharpness}/10 · Faithfulness: ${it.qualityScore.faithfulness}/10 · Artifacts: ${it.qualityScore.artifactSafety}/10\n${it.qualityScore.notes.join(' | ')}`}
+                    >
+                      <span className="text-[#D4A853] truncate">
+                        {it.qualityScore.category ? `Auto · ${it.qualityScore.category}` : 'Auto'}
+                        {it.qualityScore.verdict === 'rebalanced' ? ' (tuned)' : ''}
+                      </span>
+                      <span
+                        className={`px-1 py-px rounded border shrink-0 ${
+                          it.qualityScore.overall >= 8
+                            ? 'border-[#6B9E78]/50 bg-[#6B9E78]/10 text-[#6B9E78]'
+                            : it.qualityScore.overall >= 6.5
+                              ? 'border-[#D4A853]/50 bg-[#D4A853]/10 text-[#D4A853]'
+                              : 'border-rose-400/50 bg-rose-400/10 text-rose-300'
+                        }`}
+                      >
+                        {it.qualityScore.overall.toFixed(1)}/10
+                      </span>
+                    </div>
                   )}
 
                   {it.status === 'done' && it.flaggedTiles && it.flaggedTiles.length > 0 && (

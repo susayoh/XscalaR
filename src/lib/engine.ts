@@ -1,3 +1,4 @@
+import type { QualityScorecard } from './auto-mode';
 import type { FaceRestoreModelId } from './face-restore';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
@@ -176,6 +177,7 @@ export interface Settings {
   ensembleEnabled: boolean;
   ensembleSecondaryModel: Model;
   ensembleWeight: number;
+  autoMode: boolean;
   notifyOnComplete: boolean;
   autoOpenOutputOnComplete: boolean;
   floatingProgressHud: boolean;
@@ -218,6 +220,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ensembleEnabled: false,
   ensembleSecondaryModel: 'realesrgan-x4plus',
   ensembleWeight: 0.5,
+  autoMode: false,
   notifyOnComplete: true,
   autoOpenOutputOnComplete: false,
   floatingProgressHud: true,
@@ -626,8 +629,9 @@ export function isEnsembleActive(
 }
 
 export function effectiveModelLabel(
-  s: Pick<Settings, 'model' | 'ensembleEnabled' | 'ensembleSecondaryModel'>,
+  s: Pick<Settings, 'model' | 'ensembleEnabled' | 'ensembleSecondaryModel' | 'autoMode'>,
 ): string {
+  if (s.autoMode) return 'auto';
   return isEnsembleActive(s) ? `${s.model}+${s.ensembleSecondaryModel}` : s.model;
 }
 
@@ -713,6 +717,7 @@ export type JobConfigOverride = Partial<
     | 'ensembleEnabled'
     | 'ensembleSecondaryModel'
     | 'ensembleWeight'
+    | 'autoMode'
   >
 >;
 
@@ -742,6 +747,7 @@ export const JOB_OVERRIDE_KEYS: readonly (keyof JobConfigOverride)[] = [
   'ensembleEnabled',
   'ensembleSecondaryModel',
   'ensembleWeight',
+  'autoMode',
 ] as const;
 
 export function pickJobConfigOverride(patch: Partial<Settings>): JobConfigOverride {
@@ -790,6 +796,8 @@ export interface Job {
   engine?: EngineKind;
   provider?: string;
   configOverride?: JobConfigOverride;
+  qualityScore?: QualityScorecard;
+  autoSummary?: string;
 }
 
 export interface HistoryItemSnapshot {

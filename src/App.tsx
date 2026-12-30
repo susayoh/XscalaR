@@ -263,6 +263,8 @@ export default function App() {
                 usedTileSize: s.usedTileSize ?? it.usedTileSize,
                 engine: s.engine ?? it.engine,
                 provider: s.provider ?? it.provider,
+                qualityScore: s.qualityScore ?? it.qualityScore,
+                autoSummary: s.autoSummary ?? it.autoSummary,
               }
             : it,
         ),
@@ -477,6 +479,7 @@ export default function App() {
     }
     const needsNcnn = pending.some((i) => {
       const rs = resolveJobSettings(s, i);
+      if (rs.autoMode) return false; // Auto Mode automatically falls back to ONNX if NCNN is absent
       const custom = s.customOnnxModels || [];
       if (engineForModel(rs.model, custom) === 'ncnn') return true;
       return isEnsembleActive(rs) && engineForModel(rs.ensembleSecondaryModel, custom) === 'ncnn';
@@ -822,9 +825,11 @@ export default function App() {
           Xscala<span className="text-[#D97757]">R</span>
         </span>
         <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/15 border border-[#D4A853]/50 text-[10px] font-mono text-[#D4A853]">
-          {activeEngine === 'onnx'
-            ? `ONNX Runtime · ${activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
-            : 'Real-ESRGAN · NCNN/Vulkan'}
+          {activeCfg.autoMode
+            ? 'Auto Mode · Edge Blend + Judge'
+            : activeEngine === 'onnx'
+              ? `ONNX Runtime · ${activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
+              : 'Real-ESRGAN · NCNN/Vulkan'}
         </span>
         <button
           onClick={() => setSettingsOpen(true)}
@@ -1107,6 +1112,24 @@ export default function App() {
           )}
 
           <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-3' : 'space-y-3'}>
+          <div className="p-2 rounded-md bg-[#1A1917] border border-[#2A2824] space-y-1">
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={activeCfg.autoMode}
+                onChange={(e) => updateCfg({ autoMode: e.target.checked })}
+                className="accent-[#D4A853] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] font-semibold text-[#D4A853]">Auto Mode (Smart Blend)</span>
+            </label>
+            {activeCfg.autoMode && (
+              <p className="text-[9.5px] font-mono text-[#A6A29A] leading-snug">
+                Analyzes image & faces, pairs best 2 fast models, edge-masks detail vs skin/sky, restores faces if detected, and scores quality.
+              </p>
+            )}
+          </div>
+
+          <div className={activeCfg.autoMode ? 'opacity-55 space-y-3' : 'space-y-3'}>
           <div>
             <div className={labelCls}>Engine</div>
             {activeEngine === 'onnx' ? (
@@ -1613,6 +1636,7 @@ export default function App() {
               />
               <span className="text-[11px] text-[#A6A29A]">Skip existing outputs</span>
             </label>
+          </div>
           </div>
           </div>
         </aside>

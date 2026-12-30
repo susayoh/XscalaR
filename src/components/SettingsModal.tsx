@@ -573,6 +573,23 @@ export function SettingsModal({
                 </label>
               </div>
 
+              <div className="space-y-1.5 md:col-span-2 pb-2 border-b border-[#2A2824]/70">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoMode}
+                    onChange={(e) => onSave({ ...settings, autoMode: e.target.checked })}
+                    className="accent-[#D4A853] w-3.5 h-3.5 rounded"
+                  />
+                  <span className="text-xs font-semibold text-[#D4A853]">
+                    Auto Mode (Smart Model Router + Edge-Masked Blend + Local Quality Judge)
+                  </span>
+                </label>
+                <p className="text-[10px] text-[#6E6A63] pl-5">
+                  Automatically inspects image edges, compression, noise, and faces (YuNet), picks the best two fast models, blends edges sharply while keeping skin/skies clean, enables face restore only when needed, and scores/auto-rebalances the result.
+                </p>
+              </div>
+
               <div className="space-y-1.5 md:col-span-2 pt-2 border-t border-[#2A2824]/70">
                 <div className="flex items-center justify-between">
                   <label className="flex items-center gap-2 cursor-pointer select-none">

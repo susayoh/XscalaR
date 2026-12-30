@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import type { QualityScorecard } from './lib/auto-mode';
 import type { CropPreviewVariant, HistoryEntry, ImageStat, Job, JobStatus, Settings } from './lib/engine';
 import type { EngineKind, ModelSpec } from './lib/models';
 
@@ -55,6 +56,8 @@ export interface JobStatusEvent {
   usedTileSize?: number;
   engine?: EngineKind;
   provider?: string;
+  qualityScore?: QualityScorecard;
+  autoSummary?: string;
 }
 
 export interface CropPreviewRequest {

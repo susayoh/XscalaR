@@ -38,6 +38,8 @@ import {
   resolveFaceModel,
 } from '../src/lib/face-restore';
 import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
+import { QualityScorecard } from '../src/lib/auto-mode';
+import { blendAndJudgeAutoOutput, buildAutoPlan } from './auto-runner';
 import { detectEngine, downloadEngine } from './engine-manager';
 import { runFaceRestoreInWorker } from './face-runner';
 import { cleanupTempFiles, measureDiskUsage } from './maintenance';
@@ -756,7 +758,122 @@ async function executeWithOptionalEnsemble(
   usedTileSize: number;
   flaggedTiles: number[];
   rerunTiles: number[];
+  qualityScore?: QualityScorecard;
+  autoSummary?: string;
+  autoFaceOverride?: {
+    enabled: boolean;
+    model: Settings['faceRestoreModel'];
+    strength: number;
+    codeformerFidelity: number;
+  };
 }> {
+  if (jobSettings.autoMode) {
+    const detectorPath = getOnnxModelFilePath(FACE_DETECTOR_SPEC, faceModelsDir());
+    const installedNcnn =
+      jobSettings.exePath && fs.existsSync(path.join(path.dirname(jobSettings.exePath), 'models'))
+        ? NCNN_MODELS.filter(
+            (m) =>
+              fs.existsSync(path.join(path.dirname(jobSettings.exePath), 'models', `${m.id}.param`)) &&
+              fs.existsSync(path.join(path.dirname(jobSettings.exePath), 'models', `${m.id}.bin`)),
+          ).map((m) => m.id)
+        : [];
+    const availableOnnx = listDownloadedOnnxModels(onnxModelsDir(), jobSettings.customOnnxModels || [])
+      .filter((m) => m.downloaded)
+      .map((m) => m.id);
+    // Allow auto-download fallback if neither built-in ONNX model is downloaded yet
+    const onnxList = availableOnnx.length > 0 ? availableOnnx : ['4xPurePhoto-RealPLSKR', '4x-UltraSharpV2_Lite'];
+
+    const { profile, plan } = await buildAutoPlan(
+      job.input,
+      fs.existsSync(detectorPath) ? detectorPath : undefined,
+      installedNcnn,
+      onnxList,
+    );
+    const sameModel = plan.secondaryModel === plan.primaryModel;
+    callbacks.onLog(
+      `AUTO [${plan.category}]: ${plan.primaryModel}${sameModel ? '' : ` + ${plan.secondaryModel}`}` +
+        `${plan.faceRestore ? ` + face(${plan.faceRestoreModel})` : ''} — ${plan.reason}`,
+    );
+    callbacks.onLog(
+      `AUTO profile: edges=${(profile.edgeDensity * 100).toFixed(0)}%, flat=${(profile.flatRatio * 100).toFixed(0)}%, jpeg=${(profile.jpegBlockiness * 100).toFixed(0)}%, noise=${(profile.noiseLevel * 100).toFixed(0)}%, faces=${profile.faceCount}`,
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-auto-'));
+    const basePath = path.join(tmpDir, 'base.png');
+    const detailPath = path.join(tmpDir, 'detail.png');
+    const passSettings: Settings = { ...jobSettings, autoMode: false, ensembleEnabled: false, format: 'png' };
+
+    try {
+      const resA = await executeModelTarget(
+        { ...job, output: basePath },
+        { modelId: plan.primaryModel },
+        passSettings,
+        undefined,
+        {
+          onLog: callbacks.onLog,
+          onProgress: (p) => callbacks.onProgress(sameModel ? Math.min(92, p * 0.92) : Math.min(46, p * 0.46)),
+          isCancelled: callbacks.isCancelled,
+        },
+      );
+      if (callbacks.isCancelled()) throw new Error('cancelled');
+      await waitIfQueuePaused();
+      if (callbacks.isCancelled()) throw new Error('cancelled');
+
+      let resB = resA;
+      let secondInputPath = basePath;
+      if (!sameModel) {
+        resB = await executeModelTarget(
+          { ...job, output: detailPath },
+          { modelId: plan.secondaryModel },
+          passSettings,
+          undefined,
+          {
+            onLog: callbacks.onLog,
+            onProgress: (p) => callbacks.onProgress(46 + Math.min(46, p * 0.46)),
+            isCancelled: callbacks.isCancelled,
+          },
+        );
+        secondInputPath = detailPath;
+      }
+      if (callbacks.isCancelled()) throw new Error('cancelled');
+
+      callbacks.onLog(`AUTO blending (edge-masked + halo clamp) & running Local Quality Judge…`);
+      const { qualityScore } = await blendAndJudgeAutoOutput({
+        inputPath: job.input,
+        basePath,
+        detailPath: secondInputPath,
+        outPath: job.output,
+        plan,
+        format: jobSettings.format,
+        jpgQuality: jobSettings.jpgQuality,
+        onLog: callbacks.onLog,
+      });
+      validateImageFile(job.output, getImagePixelStats(job.input));
+      callbacks.onProgress(100);
+
+      const autoSummary = `Auto [${plan.category}] · ${sameModel ? plan.primaryModel : `${plan.primaryModel}+${plan.secondaryModel}`}`;
+      return {
+        engine: resA.engine,
+        provider: sameModel ? `Auto (${resA.provider})` : `Auto (${resA.provider}+${resB.provider})`,
+        usedTileSize: Math.min(resA.usedTileSize, resB.usedTileSize),
+        flaggedTiles: [...new Set([...resA.flaggedTiles, ...resB.flaggedTiles])],
+        rerunTiles: [...new Set([...resA.rerunTiles, ...resB.rerunTiles])],
+        qualityScore,
+        autoSummary,
+        autoFaceOverride: plan.faceRestore
+          ? {
+              enabled: true,
+              model: plan.faceRestoreModel,
+              strength: plan.faceRestoreStrength,
+              codeformerFidelity: plan.codeformerFidelity,
+            }
+          : { enabled: false, model: jobSettings.faceRestoreModel, strength: 0, codeformerFidelity: 0.7 },
+      };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
   if (!isEnsembleActive(jobSettings)) {
     return executeModelTarget(job, { modelId: jobSettings.model }, jobSettings, resumeDir, callbacks);
   }
@@ -1132,11 +1249,25 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         isCancelled,
       });
 
-      if (jobSettings.faceRestore && !isCancelled()) {
+      const effectiveFace = res.autoFaceOverride
+        ? {
+            enabled: res.autoFaceOverride.enabled || jobSettings.faceRestore,
+            model: jobSettings.faceRestore ? jobSettings.faceRestoreModel : res.autoFaceOverride.model,
+            strength: jobSettings.faceRestore ? jobSettings.faceRestoreStrength : res.autoFaceOverride.strength,
+            codeformerFidelity: jobSettings.faceRestore ? jobSettings.codeformerFidelity : res.autoFaceOverride.codeformerFidelity,
+          }
+        : {
+            enabled: jobSettings.faceRestore,
+            model: jobSettings.faceRestoreModel,
+            strength: jobSettings.faceRestoreStrength,
+            codeformerFidelity: jobSettings.codeformerFidelity,
+          };
+
+      if (effectiveFace.enabled && !isCancelled()) {
         await waitIfQueuePaused();
         if (isCancelled()) throw new Error('cancelled');
         const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
-          jobSettings.faceRestoreModel,
+          effectiveFace.model,
           (line) => send('log', line),
           isCancelled,
         );
@@ -1144,7 +1275,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
           id: job.id,
           status: 'running',
           progress: 94,
-          elapsedMs: Date.now() - startedAt,
+          elapsedMs: activeElapsedMs(),
           engine: jobEngine,
         });
         updateBackgroundProgress({
@@ -1162,8 +1293,8 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
             detectorPath,
             modelPath: faceModelPath,
             modelSpec: faceSpec,
-            strength: jobSettings.faceRestoreStrength,
-            codeformerFidelity: jobSettings.codeformerFidelity,
+            strength: effectiveFace.strength,
+            codeformerFidelity: effectiveFace.codeformerFidelity,
             preferredProvider: jobSettings.onnxProvider,
             format: jobSettings.format,
             jpgQuality: jobSettings.jpgQuality,
@@ -1178,7 +1309,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         );
       }
 
-      const elapsedMs = Date.now() - startedAt;
+      const elapsedMs = activeElapsedMs();
       batchCompleted++;
       if (!firstCompletedOutputDir) {
         firstCompletedOutputDir = path.dirname(job.output);
@@ -1197,6 +1328,8 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         usedTileSize: res.usedTileSize,
         engine: res.engine,
         provider: res.provider,
+        qualityScore: res.qualityScore,
+        autoSummary: res.autoSummary,
       });
     } catch (e) {
       const wasCancelled = isCancelled();
@@ -1524,7 +1657,7 @@ app.whenReady().then(() => {
   ipcMain.handle('queue:get', () => normalizeRestoredJobs(readArrayJson<Job>(queueFile())));
   ipcMain.handle('queue:set', (_e, jobs: Job[]) => {
     const stripped = jobs.map(
-      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize, engine, provider, configOverride }) => ({
+      ({ id, input, output, status, error, progress, elapsedMs, inStat, outStat, resumeDir, failedTileIndex, flaggedTiles, rerunTiles, usedTileSize, engine, provider, configOverride, qualityScore, autoSummary }) => ({
         id,
         input,
         output,
@@ -1542,6 +1675,8 @@ app.whenReady().then(() => {
         engine,
         provider,
         configOverride,
+        qualityScore,
+        autoSummary,
       }),
     );
     writeJson(queueFile(), stripped);
