@@ -355,9 +355,11 @@ export async function runEngineWithRetry(
   let tileSize = overrides.tileSize ?? settings.tileSize;
   let retries = 0;
   let lastGpu: string | null = null;
-  const runSettings = overrides.tta != null ? { ...settings, tta: overrides.tta } : settings;
+  let ttaEnabled = overrides.tta ?? settings.tta;
+  let droppedTta = false;
 
   while (true) {
+    const runSettings = { ...settings, tta: ttaEnabled };
     const args = buildArgs(
       { input: inputPath, output: outputPath },
       runSettings,
@@ -389,7 +391,17 @@ export async function runEngineWithRetry(
         retries++;
         continue;
       }
-      throw new Error(`${reason} (exhausted tile retries down to ${tileSize})`);
+      // Emergency fallback: drop TTA (-x) which multiplies Vulkan VRAM buffers by 8x on 4GB GPUs
+      if (ttaEnabled && !droppedTta) {
+        cb.onLog(`Tile failed at -t ${tileSize} with TTA (-x) (${reason}) — retrying without TTA at -t 64 to save VRAM`);
+        fs.rmSync(outputPath, { force: true });
+        ttaEnabled = false;
+        droppedTta = true;
+        tileSize = 64;
+        retries++;
+        continue;
+      }
+      throw new Error(`${reason} (exhausted tile retries down to ${tileSize}${droppedTta ? ' without TTA' : ''})`);
     }
   }
 }
