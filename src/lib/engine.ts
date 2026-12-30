@@ -1032,9 +1032,9 @@ export class RollingEtaEstimator {
   private readonly maxSamples: number;
 
   constructor(opts: RollingEtaOptions = {}) {
-    this.windowMs = opts.windowMs ?? 25_000;
-    this.minWarmupMs = opts.minWarmupMs ?? 1_500;
-    this.minProgressDelta = opts.minProgressDelta ?? 2;
+    this.windowMs = opts.windowMs ?? 60_000;
+    this.minWarmupMs = opts.minWarmupMs ?? 500;
+    this.minProgressDelta = opts.minProgressDelta ?? 0.5;
     this.emaAlpha = opts.emaAlpha ?? 0.35;
     this.maxSamples = opts.maxSamples ?? 32;
   }

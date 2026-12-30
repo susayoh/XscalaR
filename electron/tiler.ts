@@ -854,6 +854,8 @@ export async function upscaleWithOverlappedTiles(
         }
 
         completedSoFar++;
+        // Tick overall progress & ETA immediately after each tile completes (essential during single-tile retries!)
+        cb.onProgress(Math.min(92, ((progressOffset + completedSoFar) / totalWorkUnits) * 92));
         if (prefix === 't') {
           manifest.completedTiles.push(i);
           manifest.failedTileIndex = null;

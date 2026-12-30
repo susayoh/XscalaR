@@ -174,6 +174,14 @@ describe('engine', () => {
     // Regression resets window cleanly
     expect(eta.update(15, 50_000)).toBeNull();
     expect(eta.update(100, 60_000)).toBeNull();
+
+    // Default options produce ETA right away on large 108-tile images (~0.85% per tile)
+    const big = new RollingEtaEstimator();
+    expect(big.update(0.85, 4_000)).toBeNull(); // tile 1 baseline
+    const bigEta = big.update(1.7, 7_000); // tile 2 (3s later, +0.85%)
+    expect(bigEta).not.toBeNull();
+    expect(bigEta!).toBeGreaterThan(300);
+    expect(bigEta!).toBeLessThan(380);
   });
 
   it('reorders queue, removes completed, and normalizes restored jobs', () => {

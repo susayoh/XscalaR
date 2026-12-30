@@ -253,7 +253,10 @@ export default function App() {
                 status: s.status,
                 error: s.error,
                 progress: s.progress ?? (s.status === 'done' || s.status === 'skipped' ? 100 : undefined),
-                etaSeconds: s.etaSeconds,
+                etaSeconds:
+                  s.status === 'running'
+                    ? (s.etaSeconds ?? it.etaSeconds)
+                    : undefined,
                 elapsedMs: s.elapsedMs ?? it.elapsedMs,
                 outStat: s.outputStat || it.outStat,
                 resumeDir: s.status === 'done' || s.status === 'skipped' ? undefined : (s.resumeDir ?? it.resumeDir),
