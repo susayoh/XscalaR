@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  clampEnsembleWeight,
   clampJpgQuality,
   computeJobOutputPath,
   DEFAULT_SETTINGS,
+  effectiveModelLabel,
   effectiveScale,
   formatBytes,
   formatOutputName,
   hasJobConfigOverride,
+  isEnsembleActive,
   normalizeThreads,
   outputPath,
   pickJobConfigOverride,
@@ -407,9 +410,12 @@ export default function App() {
       showNotice('All items are already completed.');
       return;
     }
-    const needsNcnn = pending.some(
-      (i) => engineForModel(resolveJobSettings(s, i).model, s.customOnnxModels || []) === 'ncnn',
-    );
+    const needsNcnn = pending.some((i) => {
+      const rs = resolveJobSettings(s, i);
+      const custom = s.customOnnxModels || [];
+      if (engineForModel(rs.model, custom) === 'ncnn') return true;
+      return isEnsembleActive(rs) && engineForModel(rs.ensembleSecondaryModel, custom) === 'ncnn';
+    });
     if (needsNcnn && (!s.exePath || !(await b.fileExists(s.exePath)))) {
       setSettingsOpen(true);
       setLog((l) => [...l, 'Configure realesrgan-ncnn-vulkan.exe first (auto-detect, browse, or download).']);
@@ -433,7 +439,7 @@ export default function App() {
     );
     activeRunMetaRef.current = {
       ids: jobs.map((j) => j.id),
-      model: s.model,
+      model: effectiveModelLabel(s),
       scale: finalScale,
       format: s.format,
       nameTemplate: s.nameTemplate,
@@ -646,7 +652,7 @@ export default function App() {
   const previewFilename = sel
     ? basename(computeJobOutputPath(sel.input, settings, sel))
     : formatOutputName('image', activeCfg.nameTemplate, {
-        model: activeCfg.model,
+        model: effectiveModelLabel(activeCfg),
         scale: finalScale,
         format: activeCfg.format,
       });
@@ -1250,6 +1256,72 @@ export default function App() {
               </div>
             </div>
           )}
+
+          <div>
+            <div className={labelCls}>Ensemble Blend</div>
+            <label className="flex items-center gap-2 mt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={activeCfg.ensembleEnabled}
+                onChange={(e) => updateCfg({ ensembleEnabled: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#ECEAE4]">Blend two models</span>
+            </label>
+            {activeCfg.ensembleEnabled && (
+              <div className="mt-1.5 space-y-1.5">
+                <select
+                  className={fieldCls + ' !py-1'}
+                  value={activeCfg.ensembleSecondaryModel}
+                  onChange={(e) => updateCfg({ ensembleSecondaryModel: e.target.value })}
+                >
+                  <optgroup label="ONNX (DirectML / CPU)">
+                    {ONNX_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        [ONNX] {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                      </option>
+                    ))}
+                    {(settings.customOnnxModels || []).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        [ONNX Custom] {m.displayName}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="NCNN / Vulkan">
+                    {visibleNcnnModels.map((m) => {
+                      const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                      return (
+                        <option key={m.id} value={m.id} disabled={missing}>
+                          [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                </select>
+                {activeCfg.ensembleSecondaryModel === activeCfg.model ? (
+                  <div className="text-[9.5px] font-mono text-amber-300">
+                    Pick a different secondary model to blend.
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                      <span>Primary {Math.round(clampEnsembleWeight(activeCfg.ensembleWeight) * 100)}%</span>
+                      <span>Secondary {100 - Math.round(clampEnsembleWeight(activeCfg.ensembleWeight) * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={Math.round(clampEnsembleWeight(activeCfg.ensembleWeight) * 100)}
+                      onChange={(e) => updateCfg({ ensembleWeight: Number(e.target.value) / 100 })}
+                      className="w-full accent-[#D97757] cursor-pointer"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <div>
             <div className={labelCls}>Face & Eye Restore</div>

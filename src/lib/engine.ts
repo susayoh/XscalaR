@@ -61,6 +61,9 @@ export interface Settings {
   faceRestoreModel: FaceRestoreModelId;
   faceRestoreStrength: number;
   codeformerFidelity: number;
+  ensembleEnabled: boolean;
+  ensembleSecondaryModel: Model;
+  ensembleWeight: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -92,6 +95,9 @@ export const DEFAULT_SETTINGS: Settings = {
   faceRestoreModel: 'gfpgan-1.4',
   faceRestoreStrength: 0.65,
   codeformerFidelity: 0.7,
+  ensembleEnabled: false,
+  ensembleSecondaryModel: 'realesrgan-x4plus',
+  ensembleWeight: 0.5,
 };
 
 export function parseGpuName(line: string): string | null {
@@ -475,6 +481,47 @@ export function clampJpgQuality(q: number): number {
   return Math.max(1, Math.min(100, Math.round(q)));
 }
 
+export function clampEnsembleWeight(w: number): number {
+  if (!Number.isFinite(w)) return DEFAULT_SETTINGS.ensembleWeight;
+  return Math.max(0, Math.min(1, w));
+}
+
+export function isEnsembleActive(
+  s: Pick<Settings, 'ensembleEnabled' | 'model' | 'ensembleSecondaryModel'>,
+): boolean {
+  return Boolean(
+    s.ensembleEnabled &&
+      s.ensembleSecondaryModel &&
+      s.ensembleSecondaryModel.trim() !== '' &&
+      s.ensembleSecondaryModel !== s.model,
+  );
+}
+
+export function effectiveModelLabel(
+  s: Pick<Settings, 'model' | 'ensembleEnabled' | 'ensembleSecondaryModel'>,
+): string {
+  return isEnsembleActive(s) ? `${s.model}+${s.ensembleSecondaryModel}` : s.model;
+}
+
+/**
+ * Linearly blends two equal-size RGBA pixel buffers: out = primary * w + secondary * (1 - w).
+ */
+export function blendRgbaBuffers(
+  primary: Uint8Array | Buffer,
+  secondary: Uint8Array | Buffer,
+  primaryWeight: number,
+): Buffer {
+  const len = Math.min(primary.length, secondary.length);
+  const wA = clampEnsembleWeight(primaryWeight);
+  const wB = 1 - wA;
+  const out = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    const v = Math.round(primary[i] * wA + secondary[i] * wB);
+    out[i] = v <= 0 ? 0 : v >= 255 ? 255 : v;
+  }
+  return out;
+}
+
 export function effectiveScale(s: Pick<Settings, 'scale' | 'postDownscale'>): 2 | 3 | 4 {
   return s.postDownscale ? 2 : s.scale;
 }
@@ -524,6 +571,9 @@ export type JobConfigOverride = Partial<
     | 'faceRestoreModel'
     | 'faceRestoreStrength'
     | 'codeformerFidelity'
+    | 'ensembleEnabled'
+    | 'ensembleSecondaryModel'
+    | 'ensembleWeight'
   >
 >;
 
@@ -550,6 +600,9 @@ export const JOB_OVERRIDE_KEYS: readonly (keyof JobConfigOverride)[] = [
   'faceRestoreModel',
   'faceRestoreStrength',
   'codeformerFidelity',
+  'ensembleEnabled',
+  'ensembleSecondaryModel',
+  'ensembleWeight',
 ] as const;
 
 export function pickJobConfigOverride(patch: Partial<Settings>): JobConfigOverride {
@@ -575,6 +628,7 @@ export function resolveJobSettings(base: Settings, job?: Pick<Job, 'configOverri
     threads: normalizeThreads(merged.threads),
     tileOverlap: clampOverlap(merged.tileOverlap),
     jpgQuality: clampJpgQuality(merged.jpgQuality),
+    ensembleWeight: clampEnsembleWeight(merged.ensembleWeight),
   };
 }
 
@@ -674,7 +728,7 @@ export function computeJobOutputPath(
 ): string {
   const resolved = resolveJobSettings(base, job);
   return outputPath(input, resolved.outputDir, resolved.format, effectiveScale(resolved), {
-    model: resolved.model,
+    model: effectiveModelLabel(resolved),
     nameTemplate: resolved.nameTemplate,
   });
 }

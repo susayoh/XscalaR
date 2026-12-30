@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import {
+  clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
+  effectiveModelLabel,
   effectiveScale,
   formatBytes,
   formatOutputName,
@@ -122,7 +124,7 @@ export function SettingsModal({
   };
 
   const sampleName = formatOutputName('sample_photo', settings.nameTemplate, {
-    model: settings.model,
+    model: effectiveModelLabel(settings),
     scale: effectiveScale(settings),
     format: settings.format,
   });
@@ -521,6 +523,78 @@ export function SettingsModal({
                     TTA mode (-x, slower / higher quality)
                   </span>
                 </label>
+              </div>
+
+              <div className="space-y-1.5 md:col-span-2 pt-2 border-t border-[#2A2824]/70">
+                <div className="flex items-center justify-between">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={settings.ensembleEnabled}
+                      onChange={(e) => onSave({ ...settings, ensembleEnabled: e.target.checked })}
+                      className="accent-[#D97757] w-3.5 h-3.5 rounded"
+                    />
+                    <span className="text-xs font-medium text-[#ECEAE4]">
+                      Ensemble Blend Mode (dual-model weighted blend)
+                    </span>
+                  </label>
+                  {settings.ensembleEnabled && (
+                    <span className="text-[10px] font-mono text-[#D97757]">
+                      {Math.round(clampEnsembleWeight(settings.ensembleWeight) * 100)}% /{' '}
+                      {100 - Math.round(clampEnsembleWeight(settings.ensembleWeight) * 100)}%
+                    </span>
+                  )}
+                </div>
+                {settings.ensembleEnabled && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-[#A6A29A]">Secondary model</label>
+                      <select
+                        className={fieldCls}
+                        value={settings.ensembleSecondaryModel}
+                        onChange={(e) => onSave({ ...settings, ensembleSecondaryModel: e.target.value })}
+                      >
+                        <optgroup label="ONNX Runtime (DirectML / CPU)">
+                          {ONNX_MODELS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              [ONNX] {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                            </option>
+                          ))}
+                          {(settings.customOnnxModels || []).map((m) => (
+                            <option key={m.id} value={m.id}>
+                              [ONNX Custom] {m.displayName} ({m.scale}x)
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="NCNN / Vulkan">
+                          {visibleNcnnModels.map((m) => {
+                            const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                            return (
+                              <option key={m.id} value={m.id} disabled={missing}>
+                                [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                        <span>Primary ({settings.model})</span>
+                        <span>Secondary ({settings.ensembleSecondaryModel})</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={Math.round(clampEnsembleWeight(settings.ensembleWeight) * 100)}
+                        onChange={(e) => onSave({ ...settings, ensembleWeight: Number(e.target.value) / 100 })}
+                        className="w-full accent-[#D97757] cursor-pointer mt-2"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {Object.keys(settings.lastTileByGpuModel || {}).length > 0 && (

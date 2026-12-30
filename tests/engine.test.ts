@@ -21,7 +21,9 @@ import {
 } from '../src/lib/models';
 import {
   auditTileSharpness,
+  blendRgbaBuffers,
   buildArgs,
+  clampEnsembleWeight,
   clampJpgQuality,
   computeJobOutputPath,
   computePixelStats,
@@ -31,6 +33,7 @@ import {
   DEFAULT_SETTINGS,
   detectVulkanError,
   downscaleHalfSize,
+  effectiveModelLabel,
   effectiveScale,
   estimateEtaSeconds,
   featherAlpha,
@@ -38,6 +41,7 @@ import {
   formatOutputName,
   gpuModelKey,
   hasJobConfigOverride,
+  isEnsembleActive,
   isImagePath,
   isProgressOnlyLine,
   pickJobConfigOverride,
@@ -430,5 +434,30 @@ describe('engine', () => {
 
     signed[2] = Number.NaN;
     expect(signedNchwToRgba(signed, 1, 1).hasNonFinite).toBe(true);
+  });
+
+  it('blends ensemble dual-model RGBA buffers and supports per-image ensemble overrides', () => {
+    expect(clampEnsembleWeight(-0.5)).toBe(0);
+    expect(clampEnsembleWeight(1.5)).toBe(1);
+    expect(clampEnsembleWeight(Number.NaN)).toBe(0.5);
+
+    const single = { ...DEFAULT_SETTINGS, model: '4xPurePhoto-RealPLSKR', ensembleEnabled: false, ensembleSecondaryModel: 'realesrgan-x4plus' };
+    expect(isEnsembleActive(single)).toBe(false);
+    expect(effectiveModelLabel(single)).toBe('4xPurePhoto-RealPLSKR');
+
+    const sameModel = { ...single, ensembleEnabled: true, ensembleSecondaryModel: '4xPurePhoto-RealPLSKR' };
+    expect(isEnsembleActive(sameModel)).toBe(false);
+
+    const blend = { ...single, ensembleEnabled: true, ensembleSecondaryModel: 'realesrgan-x4plus', ensembleWeight: 0.7 };
+    expect(isEnsembleActive(blend)).toBe(true);
+    expect(effectiveModelLabel(blend)).toBe('4xPurePhoto-RealPLSKR+realesrgan-x4plus');
+    expect(computeJobOutputPath('C:\\in\\p.png', single, { configOverride: pickJobConfigOverride(blend) }))
+      .toContain('p_x4_4xPurePhoto-RealPLSKR+realesrgan-x4plus.png');
+
+    const bufA = new Uint8Array([100, 200, 0, 255]);
+    const bufB = new Uint8Array([200, 100, 100, 255]);
+    expect([...blendRgbaBuffers(bufA, bufB, 0.75)]).toEqual([125, 175, 25, 255]);
+    expect([...blendRgbaBuffers(bufA, bufB, 1)]).toEqual([100, 200, 0, 255]);
+    expect([...blendRgbaBuffers(bufA, bufB, 0)]).toEqual([200, 100, 100, 255]);
   });
 });

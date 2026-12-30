@@ -6,12 +6,15 @@ import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { Worker } from 'worker_threads';
 import {
+  blendRgbaBuffers,
+  clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
   gpuModelKey,
   HistoryEntry,
+  isEnsembleActive,
   isImagePath,
   Job,
   ModelRunTarget,
@@ -470,6 +473,118 @@ async function executeModelTarget(
   }
 }
 
+async function blendImageFiles(
+  primaryPath: string,
+  secondaryPath: string,
+  outPath: string,
+  primaryWeight: number,
+  format: Settings['format'],
+  jpgQuality: number,
+): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const sharp = require('sharp');
+  const decA = await sharp(primaryPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const targetW = decA.info.width;
+  const targetH = decA.info.height;
+  const decB = await sharp(secondaryPath)
+    .ensureAlpha()
+    .resize(targetW, targetH, { kernel: 'lanczos3', fit: 'fill' })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const blended = blendRgbaBuffers(decA.data, decB.data, primaryWeight);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  let pipeline = sharp(blended, { raw: { width: targetW, height: targetH, channels: 4 } });
+  if (format === 'jpg') {
+    await pipeline.removeAlpha().jpeg({ quality: clampJpgQuality(jpgQuality), mozjpeg: false }).toFile(outPath);
+  } else if (format === 'webp') {
+    await pipeline.webp({ quality: 92 }).toFile(outPath);
+  } else {
+    await pipeline.png({ compressionLevel: 6 }).toFile(outPath);
+  }
+}
+
+async function executeWithOptionalEnsemble(
+  job: Job,
+  jobSettings: Settings,
+  resumeDir: string | undefined,
+  callbacks: {
+    onLog: (line: string) => void;
+    onProgress: (pct: number) => void;
+    isCancelled: () => boolean;
+  },
+): Promise<{
+  engine: 'ncnn' | 'onnx';
+  provider: string;
+  usedTileSize: number;
+  flaggedTiles: number[];
+  rerunTiles: number[];
+}> {
+  if (!isEnsembleActive(jobSettings)) {
+    return executeModelTarget(job, { modelId: jobSettings.model }, jobSettings, resumeDir, callbacks);
+  }
+
+  const primaryWeight = clampEnsembleWeight(jobSettings.ensembleWeight);
+  const pctA = Math.round(primaryWeight * 100);
+  const pctB = 100 - pctA;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-ensemble-'));
+  const passAPath = path.join(tmpDir, 'passA.png');
+  const passBPath = path.join(tmpDir, 'passB.png');
+  const passSettings: Settings = { ...jobSettings, format: 'png' };
+
+  try {
+    callbacks.onLog(
+      `Ensemble blend: ${pctA}% ${jobSettings.model} + ${pctB}% ${jobSettings.ensembleSecondaryModel}`,
+    );
+    callbacks.onLog(`[Ensemble 1/2] Running ${jobSettings.model}…`);
+    const resA = await executeModelTarget(
+      { ...job, output: passAPath },
+      { modelId: jobSettings.model, weight: primaryWeight },
+      passSettings,
+      undefined,
+      {
+        onLog: callbacks.onLog,
+        onProgress: (p) => callbacks.onProgress(Math.min(48, p * 0.48)),
+        isCancelled: callbacks.isCancelled,
+      },
+    );
+
+    if (callbacks.isCancelled()) throw new Error('cancelled');
+
+    callbacks.onLog(`[Ensemble 2/2] Running ${jobSettings.ensembleSecondaryModel}…`);
+    const resB = await executeModelTarget(
+      { ...job, output: passBPath },
+      { modelId: jobSettings.ensembleSecondaryModel, weight: 1 - primaryWeight },
+      passSettings,
+      undefined,
+      {
+        onLog: callbacks.onLog,
+        onProgress: (p) => callbacks.onProgress(48 + Math.min(48, p * 0.48)),
+        isCancelled: callbacks.isCancelled,
+      },
+    );
+
+    if (callbacks.isCancelled()) throw new Error('cancelled');
+
+    callbacks.onLog(`Blending ${pctA}% / ${pctB}% → ${job.output}`);
+    await blendImageFiles(passAPath, passBPath, job.output, primaryWeight, jobSettings.format, jobSettings.jpgQuality);
+    validateImageFile(job.output, getImagePixelStats(job.input));
+    callbacks.onProgress(100);
+
+    const provider =
+      resA.provider === resB.provider ? `${resA.provider} (blend)` : `${resA.provider}+${resB.provider}`;
+    return {
+      engine: resA.engine,
+      provider,
+      usedTileSize: Math.min(resA.usedTileSize, resB.usedTileSize),
+      flaggedTiles: [...new Set([...resA.flaggedTiles, ...resB.flaggedTiles])],
+      rerunTiles: [...new Set([...resA.rerunTiles, ...resB.rerunTiles])],
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
   cancelledAll = false;
   cancelledJobIds.clear();
@@ -503,8 +618,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     currentJobId = job.id;
     const startedAt = Date.now();
     const etaEstimator = new RollingEtaEstimator();
-    const target: ModelRunTarget = { modelId: jobSettings.model };
-    const jobEngine = engineForModel(target.modelId, jobSettings.customOnnxModels);
+    const jobEngine = engineForModel(jobSettings.model, jobSettings.customOnnxModels);
 
     send('job-status', {
       id: job.id,
@@ -519,7 +633,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
-      const res = await executeModelTarget(job, target, jobSettings, resumeDir, {
+      const res = await executeWithOptionalEnsemble(job, jobSettings, resumeDir, {
         onLog: (line) => send('log', line),
         onProgress: (pct) => {
           const elapsedMs = Date.now() - startedAt;
