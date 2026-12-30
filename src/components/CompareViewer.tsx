@@ -177,6 +177,38 @@ export function CompareViewer({
   const [exportLabels, setExportLabels] = useState(true);
   const [exporting, setExporting] = useState(false);
   const exportBtnRef = useRef<HTMLButtonElement>(null);
+  const exportPopoverRef = useRef<HTMLDivElement>(null);
+
+  // Close Export popover on outside click, Escape, or image change
+  useEffect(() => {
+    if (!afterSrc) setExportOpen(false);
+  }, [afterSrc]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !exportPopoverRef.current?.contains(target) &&
+        !exportBtnRef.current?.contains(target)
+      ) {
+        setExportOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setExportOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [exportOpen]);
   const [zoomMode, setZoomMode] = useState<'fit' | 'actual' | 'custom'>('fit');
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -784,7 +816,14 @@ export function CompareViewer({
       ctx.fillStyle = '#141311';
       ctx.fillRect(0, 0, layoutOut.width, layoutOut.height);
 
-      const drawPill = (text: string, x: number, y: number, align: 'left' | 'right' | 'center', accent = false) => {
+      const drawPill = (
+        text: string,
+        x: number,
+        y: number,
+        align: 'left' | 'right' | 'center',
+        accent = false,
+        centerVerticallyIn?: number,
+      ) => {
         const fontSize = Math.max(14, Math.min(28, Math.round(layoutOut.height * 0.022)));
         ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
         const padX = Math.round(fontSize * 0.65);
@@ -793,7 +832,7 @@ export function CompareViewer({
         const bw = tw + padX * 2;
         const bh = fontSize + padY * 2;
         const bx = align === 'center' ? x - bw / 2 : align === 'right' ? x - bw : x;
-        const by = y;
+        const by = centerVerticallyIn != null ? Math.round((centerVerticallyIn - bh) / 2) : y;
         ctx.fillStyle = 'rgba(20, 19, 17, 0.88)';
         ctx.strokeStyle = accent ? 'rgba(217, 119, 87, 0.78)' : 'rgba(60, 56, 50, 0.9)';
         ctx.lineWidth = Math.max(1.5, fontSize / 12);
@@ -852,9 +891,22 @@ export function CompareViewer({
           layoutOut.afterRect.h,
         );
         if (exportLabels && layoutOut.headerHeight > 0) {
-          const cy = Math.round(layoutOut.headerHeight * 0.14);
-          drawPill(beforeText, layoutOut.beforeRect.x + layoutOut.beforeRect.w / 2, cy, 'center', false);
-          drawPill(afterText, layoutOut.afterRect.x + layoutOut.afterRect.w / 2, cy, 'center', true);
+          drawPill(
+            beforeText,
+            layoutOut.beforeRect.x + layoutOut.beforeRect.w / 2,
+            0,
+            'center',
+            false,
+            layoutOut.headerHeight,
+          );
+          drawPill(
+            afterText,
+            layoutOut.afterRect.x + layoutOut.afterRect.w / 2,
+            0,
+            'center',
+            true,
+            layoutOut.headerHeight,
+          );
         }
       }
 
@@ -999,6 +1051,7 @@ export function CompareViewer({
             </button>
             {exportOpen && (
               <div
+                ref={exportPopoverRef}
                 style={{ top: exportPopoverPos.top, right: exportPopoverPos.right }}
                 className="fixed z-40 w-56 rounded-lg bg-[#181715] border border-[#312F2B] shadow-2xl p-2.5 space-y-2"
               >

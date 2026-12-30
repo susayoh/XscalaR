@@ -137,10 +137,14 @@ export function SettingsModal({
     try {
       const res = await b.cleanupTempFiles();
       setDiskUsage(res.usage);
+      const protectedNote =
+        res.skippedProtected && res.skippedProtected > 0
+          ? ` (kept ${res.skippedProtected} active resume dir${res.skippedProtected === 1 ? '' : 's'})`
+          : '';
       setCleanupMsg(
         res.removedEntries > 0
-          ? `Cleaned ${res.removedEntries} item${res.removedEntries === 1 ? '' : 's'} (freed ${formatBytes(res.freedBytes)}).`
-          : 'Temp directory is already clean.',
+          ? `Cleaned ${res.removedEntries} item${res.removedEntries === 1 ? '' : 's'} (freed ${formatBytes(res.freedBytes)})${protectedNote}.`
+          : `Temp directory is already clean${protectedNote}.`,
       );
     } catch (err) {
       setCleanupMsg(err instanceof Error ? err.message : String(err));

@@ -97,9 +97,17 @@ export function measureDiskUsage(params: {
 export function cleanupTempFiles(params: {
   tempDir: string;
   userDataDir: string;
-}): { freedBytes: number; removedEntries: number; usage: DiskUsageReport } {
+  protectedPaths?: readonly string[];
+}): { freedBytes: number; removedEntries: number; skippedProtected: number; usage: DiskUsageReport } {
   let freedBytes = 0;
   let removedEntries = 0;
+  let skippedProtected = 0;
+
+  const protectedSet = new Set(
+    (params.protectedPaths || [])
+      .filter(Boolean)
+      .map((p) => path.resolve(p).toLowerCase()),
+  );
 
   let entries: fs.Dirent[] = [];
   try {
@@ -111,6 +119,11 @@ export function cleanupTempFiles(params: {
   for (const entry of entries) {
     if (!isXscalarTempName(entry.name)) continue;
     const full = path.join(params.tempDir, entry.name);
+    const resolvedLower = path.resolve(full).toLowerCase();
+    if (protectedSet.has(resolvedLower)) {
+      skippedProtected += 1;
+      continue;
+    }
     const stat = dirSizeRecursive(full);
     try {
       fs.rmSync(full, { recursive: true, force: true });
@@ -125,5 +138,5 @@ export function cleanupTempFiles(params: {
     userDataDir: params.userDataDir,
     tempDir: params.tempDir,
   });
-  return { freedBytes, removedEntries, usage };
+  return { freedBytes, removedEntries, skippedProtected, usage };
 }

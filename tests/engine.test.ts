@@ -532,8 +532,18 @@ describe('engine', () => {
       const cleaned = cleanupTempFiles({ userDataDir, tempDir });
       expect(cleaned.freedBytes).toBe(512);
       expect(cleaned.removedEntries).toBe(1);
+      expect(cleaned.skippedProtected).toBe(0);
       expect(cleaned.usage.temp.bytes).toBe(0);
       expect(fs.existsSync(path.join(tempDir, 'unrelated.tmp'))).toBe(true);
+
+      // Resumable tile dirs referenced by errored jobs must NOT be deleted
+      const protectedDir = path.join(tempDir, 'xscalar-tiles-keepme');
+      fs.mkdirSync(protectedDir, { recursive: true });
+      fs.writeFileSync(path.join(protectedDir, 'out-0.png'), Buffer.alloc(128));
+      const keptRun = cleanupTempFiles({ userDataDir, tempDir, protectedPaths: [protectedDir] });
+      expect(keptRun.removedEntries).toBe(0);
+      expect(keptRun.skippedProtected).toBe(1);
+      expect(fs.existsSync(protectedDir)).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -542,6 +552,8 @@ describe('engine', () => {
   it('guards Watch Folder mode against duplicates, non-images, and output loops', async () => {
     expect(isLikelyGeneratedOutputName('photo_x4_4xPurePhoto-RealPLSKR.png')).toBe(true);
     expect(isLikelyGeneratedOutputName('photo_x2.jpg')).toBe(true);
+    expect(isLikelyGeneratedOutputName('photo_x4_a+b.png')).toBe(true);
+    expect(isLikelyGeneratedOutputName('frame_x2_raw_001.png')).toBe(false);
     expect(isLikelyGeneratedOutputName('vacation_portrait.png')).toBe(false);
 
     expect(
@@ -575,16 +587,19 @@ describe('engine', () => {
     // WatchFolderService skips pre-existing files, buffers while paused, and flushes on resume
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-test-watch-'));
     const received: string[] = [];
-    const watcher = new WatchFolderService({
-      onFile: (f) => received.push(path.basename(f)),
-      onStatus: () => {},
-    });
+    const watcher = new WatchFolderService(
+      {
+        onFile: (f) => received.push(path.basename(f)),
+        onStatus: () => {},
+      },
+      { stabilityIntervalMs: 120, requiredStableChecks: 2, pollIntervalMs: 500 },
+    );
     try {
       fs.writeFileSync(path.join(tmp, 'old.png'), Buffer.alloc(128));
       watcher.start(tmp, { ignoreExisting: true });
       watcher.pause();
       fs.writeFileSync(path.join(tmp, 'drop1.png'), Buffer.alloc(256));
-      await new Promise((r) => setTimeout(r, 1400));
+      await new Promise((r) => setTimeout(r, 900));
       expect(received).toEqual([]);
       expect(watcher.getStatus().bufferedCount).toBe(1);
       watcher.resume();

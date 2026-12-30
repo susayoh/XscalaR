@@ -111,6 +111,7 @@ export function CropPreviewModal({
 
   const panDragRef = useRef<{ startX: number; startY: number; px: number; py: number } | null>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
+  const hasMovedCropRef = useRef(false);
 
   const clampedRect = clampCropRect(cropOrigin.x, cropOrigin.y, CROP_SIZE, imgNatural.w, imgNatural.h);
 
@@ -158,6 +159,7 @@ export function CropPreviewModal({
   const updateCropFromPointer = (clientX: number, clientY: number) => {
     const el = pickerRef.current;
     if (!el) return;
+    hasMovedCropRef.current = true;
     const rect = el.getBoundingClientRect();
     const u = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
     const v = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
@@ -347,6 +349,7 @@ export function CropPreviewModal({
                   <button
                     className="text-[9px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer"
                     onClick={() => {
+                      hasMovedCropRef.current = true;
                       const r = clampCropRect(imgNatural.w / 2 - CROP_SIZE / 2, imgNatural.h * 0.25 - CROP_SIZE / 2, CROP_SIZE, imgNatural.w, imgNatural.h);
                       setCropOrigin({ x: r.left, y: r.top });
                     }}
@@ -356,6 +359,7 @@ export function CropPreviewModal({
                   <button
                     className="text-[9px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer"
                     onClick={() => {
+                      hasMovedCropRef.current = true;
                       const r = clampCropRect(imgNatural.w / 2 - CROP_SIZE / 2, imgNatural.h / 2 - CROP_SIZE / 2, CROP_SIZE, imgNatural.w, imgNatural.h);
                       setCropOrigin({ x: r.left, y: r.top });
                     }}
@@ -386,6 +390,16 @@ export function CropPreviewModal({
                     const im = e.currentTarget;
                     if (im.naturalWidth > 0 && im.naturalHeight > 0) {
                       setImgNatural({ w: im.naturalWidth, h: im.naturalHeight });
+                      if (!hasMovedCropRef.current) {
+                        const r = clampCropRect(
+                          im.naturalWidth / 2 - CROP_SIZE / 2,
+                          im.naturalHeight / 2 - CROP_SIZE / 2,
+                          CROP_SIZE,
+                          im.naturalWidth,
+                          im.naturalHeight,
+                        );
+                        setCropOrigin({ x: r.left, y: r.top });
+                      }
                     }
                   }}
                   className="w-full max-h-[200px] object-contain block pointer-events-none"
@@ -449,11 +463,14 @@ export function CropPreviewModal({
                       ))}
                     </optgroup>
                     <optgroup label="NCNN / Vulkan">
-                      {visibleNcnnModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          [NCNN] {m.displayName}
-                        </option>
-                      ))}
+                      {NCNN_MODELS.filter((m) => installedNcnnIds === null || installedNcnnIds.includes(m.id) || m.id === v.model).map((m) => {
+                        const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                        return (
+                          <option key={m.id} value={m.id} disabled={missing}>
+                            [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                          </option>
+                        );
+                      })}
                     </optgroup>
                   </select>
 
@@ -579,6 +596,16 @@ export function CropPreviewModal({
                             title="Apply to selected image"
                           >
                             Use
+                          </button>
+                          <button
+                            className="px-1.5 py-0.5 rounded bg-[#22211E] hover:bg-[#D4A853]/20 border border-[#312F2B] hover:border-[#D4A853]/60 text-[9.5px] font-mono text-[#A6A29A] hover:text-[#D4A853] cursor-pointer"
+                            onClick={() => {
+                              onApplyVariant(v, 'global');
+                              onClose();
+                            }}
+                            title="Apply as global default for all images"
+                          >
+                            All
                           </button>
                         </div>
                       )}

@@ -15,10 +15,16 @@ export interface WatchFolderCallbacks {
   onLog?: (line: string) => void;
 }
 
+export interface WatchFolderOptions {
+  pollIntervalMs?: number;
+  stabilityIntervalMs?: number;
+  requiredStableChecks?: number;
+}
+
 /**
  * Watches a single folder for newly dropped images with stability polling
- * (waits until file size stays >0 and unchanged across 2 checks), pause/resume
- * buffering, and loop protection against XscalaR's own outputs.
+ * (waits until file size stays >0 and unchanged across consecutive checks),
+ * pause/resume buffering, and loop protection against XscalaR's own outputs.
  */
 export class WatchFolderService {
   private watcher: fs.FSWatcher | null = null;
@@ -32,9 +38,15 @@ export class WatchFolderService {
   private pending = new Map<string, { size: number; stableChecks: number }>();
   private buffered: string[] = [];
   private readonly cb: WatchFolderCallbacks;
+  private readonly pollIntervalMs: number;
+  private readonly stabilityIntervalMs: number;
+  private readonly requiredStableChecks: number;
 
-  constructor(cb: WatchFolderCallbacks) {
+  constructor(cb: WatchFolderCallbacks, opts: WatchFolderOptions = {}) {
     this.cb = cb;
+    this.pollIntervalMs = opts.pollIntervalMs ?? 2500;
+    this.stabilityIntervalMs = opts.stabilityIntervalMs ?? 500;
+    this.requiredStableChecks = Math.max(1, opts.requiredStableChecks ?? 2);
   }
 
   private key(p: string): string {
@@ -64,7 +76,7 @@ export class WatchFolderService {
   }
 
   start(folderPath: string, opts?: { outputDir?: string; ignoreExisting?: boolean }): WatchFolderStatus {
-    this.stop();
+    this.stopInternal(false);
     const trimmed = (folderPath || '').trim();
     if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
       throw new Error(`Watch folder does not exist: ${trimmed || '(empty)'}`);
@@ -99,15 +111,15 @@ export class WatchFolderService {
     });
 
     // Fallback scan handles files missed by OS fs.watch (e.g. OneDrive / network drives)
-    this.pollTimer = setInterval(() => this.scanFolder(), 2500);
-    this.stabilityTimer = setInterval(() => this.checkPendingStability(), 500);
+    this.pollTimer = setInterval(() => this.scanFolder(), this.pollIntervalMs);
+    this.stabilityTimer = setInterval(() => this.checkPendingStability(), this.stabilityIntervalMs);
 
     this.cb.onLog?.(`Watching folder: ${this.folder} (existing files skipped: ${this.seen.size})`);
     this.emitStatus();
     return this.getStatus();
   }
 
-  stop(): WatchFolderStatus {
+  private stopInternal(emit: boolean): WatchFolderStatus {
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
@@ -123,8 +135,12 @@ export class WatchFolderService {
     this.pending.clear();
     this.buffered = [];
     this.paused = false;
-    this.emitStatus();
+    if (emit) this.emitStatus();
     return this.getStatus();
+  }
+
+  stop(): WatchFolderStatus {
+    return this.stopInternal(true);
   }
 
   pause(): WatchFolderStatus {
@@ -183,19 +199,21 @@ export class WatchFolderService {
 
   private checkPendingStability(): void {
     if (this.pending.size === 0) return;
+    // Read directory listing once per tick instead of once per pending file
+    const dirMap = new Map<string, string>();
+    try {
+      for (const name of fs.readdirSync(this.folder)) {
+        const full = path.join(this.folder, name);
+        dirMap.set(this.key(full), full);
+      }
+    } catch {
+      this.pending.clear();
+      return;
+    }
+
     const nowEntries = [...this.pending.entries()];
     for (const [k, state] of nowEntries) {
-      // Find actual case-preserved path inside folder
-      let resolved: string | null = null;
-      try {
-        const hit = fs
-          .readdirSync(this.folder)
-          .find((name) => this.key(path.join(this.folder, name)) === k);
-        if (hit) resolved = path.join(this.folder, hit);
-      } catch {
-        this.pending.delete(k);
-        continue;
-      }
+      const resolved = dirMap.get(k);
       if (!resolved) {
         this.pending.delete(k);
         continue;
@@ -214,7 +232,7 @@ export class WatchFolderService {
       if (size <= 0) continue;
       if (size === state.size) {
         state.stableChecks += 1;
-        if (state.stableChecks >= 1) {
+        if (state.stableChecks >= this.requiredStableChecks) {
           this.pending.delete(k);
           this.seen.add(k);
           if (this.paused) {

@@ -70,6 +70,7 @@ let onnxDownloadAbort: AbortController | null = null;
 let win: BrowserWindow | null = null;
 let current: ChildProcess | null = null;
 let currentJobId: string | null = null;
+let queueRunning = false;
 let cancelledAll = false;
 const cancelledJobIds = new Set<string>();
 let downloadAbort: AbortController | null = null;
@@ -197,6 +198,10 @@ function expandPaths(paths: string[]): string[] {
 
 function loadSettingsWithAutoDetect(): Settings {
   const settings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+  // Watcher does not auto-start across app restarts, so keep UI state accurate
+  if (settings.watchFolderEnabled) {
+    settings.watchFolderEnabled = false;
+  }
   const exeMissing = !settings.exePath || !fs.existsSync(settings.exePath);
   if (exeMissing) {
     const detected = detectEngine(app.getPath('userData'), app.getAppPath());
@@ -600,11 +605,14 @@ async function executeWithOptionalEnsemble(
 async function ensureFaceModelFiles(
   faceRestoreModel: string,
   onLog: (line: string) => void,
+  isCancelled: () => boolean = () => false,
 ): Promise<{ detectorPath: string; faceModelPath: string; faceSpec: NonNullable<ReturnType<typeof resolveFaceModel>> }> {
   const faceSpec = resolveFaceModel(faceRestoreModel) || resolveFaceModel('gfpgan-1.4')!;
   const ensureFile = async (spec: typeof FACE_DETECTOR_SPEC) => {
+    if (isCancelled()) throw new Error('cancelled');
     const targetPath = getOnnxModelFilePath(spec, faceModelsDir());
     if (!fs.existsSync(targetPath) || (spec.expectedBytes && fs.statSync(targetPath).size !== spec.expectedBytes)) {
+      if (faceDownloadAbort) throw new Error('Another face model download is already in progress.');
       onLog(`Downloading face model ${spec.displayName}…`);
       const controller = new AbortController();
       faceDownloadAbort = controller;
@@ -685,6 +693,8 @@ async function runCropPreviewBatch(req: {
       const variantSettings: Settings = {
         ...baseSettings,
         model: v.model,
+        scale: 4,
+        postDownscale: false,
         format: 'png',
         overlappedTiling: false,
         qualityMode: false,
@@ -721,6 +731,7 @@ async function runCropPreviewBatch(req: {
           const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
             v.faceRestoreModel,
             (line) => send('log', `[A/B ${i + 1}] ${line}`),
+            () => cropPreviewCancelled,
           );
           await runFaceRestoreInWorker(
             {
@@ -780,6 +791,7 @@ async function runCropPreviewBatch(req: {
 }
 
 async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
+  queueRunning = true;
   cancelledAll = false;
   cancelledJobIds.clear();
   const diskSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
@@ -789,6 +801,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     threads: normalizeThreads(settings.threads),
     tileOverlap: clampOverlap(settings.tileOverlap),
     jpgQuality: clampJpgQuality(settings.jpgQuality),
+    ensembleWeight: clampEnsembleWeight(settings.ensembleWeight),
     lastTileByGpuModel: diskSettings.lastTileByGpuModel || settings.lastTileByGpuModel || {},
     lastOnnxTileByProviderModel: diskSettings.lastOnnxTileByProviderModel || settings.lastOnnxTileByProviderModel || {},
     customOnnxModels: diskSettings.customOnnxModels || settings.customOnnxModels || [],
@@ -798,6 +811,8 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
   let batchSkipped = 0;
   let batchFailed = 0;
   let firstCompletedOutputDir: string | null = null;
+
+  try {
 
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
@@ -849,6 +864,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
           jobSettings.faceRestoreModel,
           (line) => send('log', line),
+          isCancelled,
         );
         send('job-status', {
           id: job.id,
@@ -930,6 +946,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     if (safeSettings.notifyOnComplete && Notification.isSupported()) {
       try {
         const iconPath = path.join(__dirname, '../../build/icon.png');
+        const icon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined;
         const parts: string[] = [];
         if (batchCompleted > 0) parts.push(`${batchCompleted} done`);
         if (batchSkipped > 0) parts.push(`${batchSkipped} skipped`);
@@ -937,7 +954,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         const notif = new Notification({
           title: 'XscalaR — Batch complete',
           body: parts.join(' · '),
-          icon: fs.existsSync(iconPath) ? iconPath : undefined,
+          icon: icon && !icon.isEmpty() ? icon : undefined,
         });
         notif.on('click', () => {
           if (win && !win.isDestroyed()) {
@@ -958,8 +975,11 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     }
   }
 
-  cancelledJobIds.clear();
-  send('queue-done', {});
+  } finally {
+    queueRunning = false;
+    cancelledJobIds.clear();
+    send('queue-done', {});
+  }
 }
 
 function getAppIconPath(): string | undefined {
@@ -1016,6 +1036,7 @@ app.whenReady().then(() => {
       jpgQuality: clampJpgQuality(s.jpgQuality),
       tileOverlap: clampOverlap(s.tileOverlap),
       threads: normalizeThreads(s.threads),
+      ensembleWeight: clampEnsembleWeight(s.ensembleWeight),
     };
     writeJson(settingsFile(), merged);
     watchService.setOutputDir(merged.outputDir);
@@ -1265,10 +1286,16 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('queue:run', (_e, jobs: Job[], settings: Settings) => {
+    if (queueRunning || cropPreviewRunning) {
+      throw new Error(cropPreviewRunning ? 'Wait for A/B crop preview to finish before starting the queue.' : 'A queue run is already in progress.');
+    }
     void runQueue(jobs, settings);
     return true;
   });
   ipcMain.handle('job:resume', (_e, job: Job, settings: Settings) => {
+    if (queueRunning || cropPreviewRunning) {
+      throw new Error(cropPreviewRunning ? 'Wait for A/B crop preview to finish before resuming.' : 'A queue run is already in progress.');
+    }
     const resumeMap = job.resumeDir ? { [job.id]: job.resumeDir } : undefined;
     void runQueue([job], settings, { resumeMap });
     return true;
@@ -1295,7 +1322,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('preview:run-crop', (_e, req) => {
-    if (currentJobId) {
+    if (queueRunning || currentJobId) {
       throw new Error('Wait for the active queue job to finish before running A/B crop preview.');
     }
     void runCropPreviewBatch(req);
@@ -1354,10 +1381,16 @@ app.whenReady().then(() => {
     measureDiskUsage({ userDataDir: app.getPath('userData'), tempDir: os.tmpdir() }),
   );
   ipcMain.handle('maintenance:cleanup-temp', () => {
-    if (currentJobId || cropPreviewRunning) {
+    if (queueRunning || currentJobId || cropPreviewRunning) {
       throw new Error('Cannot clean temp files while an upscale or crop preview is running.');
     }
-    return cleanupTempFiles({ userDataDir: app.getPath('userData'), tempDir: os.tmpdir() });
+    const queued = readArrayJson<Job>(queueFile());
+    const protectedPaths = queued.map((j) => j.resumeDir).filter((p): p is string => Boolean(p));
+    return cleanupTempFiles({
+      userDataDir: app.getPath('userData'),
+      tempDir: os.tmpdir(),
+      protectedPaths,
+    });
   });
   ipcMain.handle('maintenance:open-user-data', () => {
     void shell.openPath(app.getPath('userData'));
@@ -1406,6 +1439,14 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   cancelledAll = true;
   watchService.stop();
+  try {
+    const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    if (s.watchFolderEnabled) {
+      writeJson(settingsFile(), { ...s, watchFolderEnabled: false });
+    }
+  } catch {
+    // ignore settings write error during shutdown
+  }
   downloadAbort?.abort();
   onnxDownloadAbort?.abort();
   faceDownloadAbort?.abort();

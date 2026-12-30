@@ -150,7 +150,12 @@ export interface XscalarBridge {
     dataUrl: string;
   }): Promise<{ savedPath: string | null }>;
   getDiskUsage?(): Promise<DiskUsageReport>;
-  cleanupTempFiles?(): Promise<{ freedBytes: number; removedEntries: number; usage: DiskUsageReport }>;
+  cleanupTempFiles?(): Promise<{
+    freedBytes: number;
+    removedEntries: number;
+    skippedProtected?: number;
+    usage: DiskUsageReport;
+  }>;
   openUserData?(): Promise<boolean>;
   watchStart?(folder: string, opts?: { outputDir?: string; ignoreExisting?: boolean }): Promise<WatchFolderStatus>;
   watchStop?(): Promise<WatchFolderStatus>;

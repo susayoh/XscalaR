@@ -893,7 +893,9 @@ function normalizeCmpPath(p: string): string {
 
 export function isLikelyGeneratedOutputName(fileName: string): boolean {
   const base = fileName.split(/[\\/]/).pop() || fileName;
-  return /_x[234](?:_|\.)/i.test(base);
+  // Match XscalaR's default templates:
+  //   name_x4.png, name_x4_model.png, name_model_x4.png, name_x4_modelA+modelB.png
+  return /_x[234](?:_[a-z0-9.+-]+)?\.(?:png|jpe?g|webp)$/i.test(base);
 }
 
 /**

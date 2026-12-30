@@ -11,7 +11,6 @@ import {
   hasJobConfigOverride,
   isEnsembleActive,
   normalizeThreads,
-  outputPath,
   pickJobConfigOverride,
   removeCompleted,
   reorderItems,
@@ -105,6 +104,7 @@ export default function App() {
   watchStatusRef.current = watchStatus;
   const addPathsRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
   const runAllRef = useRef<() => Promise<void>>(async () => {});
+  const inFlightAddsRef = useRef<Set<string>>(new Set());
   const hydratedQueueRef = useRef(false);
   const activeRunMetaRef = useRef<{ ids: string[]; model: string; scale: 2 | 3 | 4; format: Format; nameTemplate: string } | null>(null);
   const persistTimerRef = useRef<number | null>(null);
@@ -427,23 +427,32 @@ export default function App() {
     const s = settingsRef.current;
     const fresh: QueueItem[] = [];
     for (const input of expanded) {
-      if (itemsRef.current.some((i) => i.input === input)) continue;
-      const item: QueueItem = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        input,
-        output: outputPath(input, s.outputDir, s.format, effectiveScale(s), {
-          model: s.model,
-          nameTemplate: s.nameTemplate,
-        }),
-        status: 'queued',
-      };
-      const [inStat, thumb] = await Promise.all([b.stat(input), loadImageUrl(input)]);
-      item.inStat = inStat;
-      item.thumb = thumb || undefined;
-      fresh.push(item);
+      const cmp = input.toLowerCase();
+      if (inFlightAddsRef.current.has(cmp) || itemsRef.current.some((i) => i.input.toLowerCase() === cmp)) {
+        continue;
+      }
+      inFlightAddsRef.current.add(cmp);
+      try {
+        const item: QueueItem = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          input,
+          output: computeJobOutputPath(input, s, null),
+          status: 'queued',
+        };
+        const [inStat, thumb] = await Promise.all([b.stat(input), loadImageUrl(input)]);
+        item.inStat = inStat;
+        item.thumb = thumb || undefined;
+        fresh.push(item);
+      } finally {
+        inFlightAddsRef.current.delete(cmp);
+      }
     }
     if (fresh.length) {
-      setItems((p) => [...p, ...fresh]);
+      setItems((p) => {
+        const existing = new Set(p.map((i) => i.input.toLowerCase()));
+        const unique = fresh.filter((f) => !existing.has(f.input.toLowerCase()));
+        return unique.length ? [...p, ...unique] : p;
+      });
       setSelected((cur) => cur || fresh[0].id);
     }
   }, [loadImageUrl]);
@@ -493,10 +502,16 @@ export default function App() {
       nameTemplate: s.nameTemplate,
     };
     setRunning(true);
-    await b.runQueue(
-      jobs.map(({ thumb: _t, outThumb: _ot, ...job }) => job),
-      s,
-    );
+    try {
+      await b.runQueue(
+        jobs.map(({ thumb: _t, outThumb: _ot, ...job }) => job),
+        s,
+      );
+    } catch (err) {
+      activeRunMetaRef.current = null;
+      setRunning(false);
+      showNotice(err instanceof Error ? err.message : String(err));
+    }
   }, [showNotice]);
   runAllRef.current = runAll;
 
@@ -615,9 +630,15 @@ export default function App() {
       };
       setRunning(true);
       const { thumb: _t, outThumb: _ot, ...jobOnly } = target;
-      await b.resumeJob({ ...jobOnly, status: 'queued', error: undefined }, s);
+      try {
+        await b.resumeJob({ ...jobOnly, status: 'queued', error: undefined }, s);
+      } catch (err) {
+        activeRunMetaRef.current = null;
+        setRunning(false);
+        showNotice(err instanceof Error ? err.message : String(err));
+      }
     },
-    [],
+    [showNotice],
   );
 
   const handleReopenHistory = useCallback(
