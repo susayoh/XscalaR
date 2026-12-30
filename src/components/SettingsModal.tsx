@@ -3,15 +3,18 @@ import {
   clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
+  detectUpscaleMode,
   effectiveModelLabel,
   effectiveScale,
   formatBytes,
   formatOutputName,
+  getUpscaleModePatch,
   NAME_TEMPLATE_PRESETS,
   normalizeThreads,
   OVERLAP_PRESETS,
   THREAD_PRESETS,
   TILE_PRESETS,
+  UPSCALE_MODE_INFO,
 } from '../lib/engine';
 import type { Density, Format, Settings } from '../lib/engine';
 import {
@@ -316,6 +319,48 @@ export function SettingsModal({
           {/* Defaults section */}
           <section className={sectionCard}>
             <span className={sectionTitle}>Default Processing</span>
+            {(() => {
+              const mode = detectUpscaleMode(settings, selectedEngine);
+              return (
+                <div className="space-y-1.5 pb-2 border-b border-[#2A2824]/70">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] text-[#A6A29A]">Simple Mode</label>
+                    {mode === 'custom' && (
+                      <span className="text-[9.5px] font-mono px-1.5 py-px rounded bg-[#141311] border border-[#2A2824] text-[#A6A29A]">
+                        Custom
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 rounded-md overflow-hidden border border-[#2A2824] bg-[#141311] max-w-sm">
+                    {(['fast', 'quality', 'auto'] as const).map((m, idx) => {
+                      const active = mode === m;
+                      const activeCls =
+                        m === 'auto'
+                          ? 'bg-[#D4A853]/20 text-[#D4A853] font-semibold'
+                          : m === 'quality'
+                            ? 'bg-[#D97757]/20 text-[#D97757] font-semibold'
+                            : 'bg-[#6B9E78]/20 text-[#6B9E78] font-semibold';
+                      return (
+                        <button
+                          key={m}
+                          onClick={() => onSave({ ...settings, ...getUpscaleModePatch(m) })}
+                          className={`py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                            idx > 0 ? 'border-l border-[#2A2824]' : ''
+                          } ${active ? activeCls : 'text-[#A6A29A] hover:text-[#ECEAE4]'}`}
+                        >
+                          {UPSCALE_MODE_INFO[m].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-[#6E6A63]">
+                    {mode === 'custom'
+                      ? 'Custom settings active. Click Fast, Quality, or Auto to apply a clean preset.'
+                      : UPSCALE_MODE_INFO[mode].summary}
+                  </p>
+                </div>
+              );
+            })()}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1">
                 <label className="text-[11px] text-[#A6A29A]">Model (engine auto-selected)</label>

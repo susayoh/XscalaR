@@ -41,6 +41,7 @@ import {
   computeTileGrid,
   DEFAULT_NAME_TEMPLATE,
   DEFAULT_SETTINGS,
+  detectUpscaleMode,
   detectVulkanError,
   downscaleHalfSize,
   effectiveModelLabel,
@@ -49,6 +50,7 @@ import {
   featherAlpha,
   formatDuration,
   formatOutputName,
+  getUpscaleModePatch,
   gpuModelKey,
   hasJobConfigOverride,
   isEnsembleActive,
@@ -631,5 +633,46 @@ describe('engine', () => {
       watcher.stop();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('detects and applies Fast, Quality, Auto, and Custom upscale modes across engines', () => {
+    // Fresh defaults start cleanly in Fast mode on both engines
+    expect(detectUpscaleMode(DEFAULT_SETTINGS, 'ncnn')).toBe('fast');
+    expect(detectUpscaleMode(DEFAULT_SETTINGS, 'onnx')).toBe('fast');
+
+    // Quality preset applies and detects cleanly on both engines
+    const quality = { ...DEFAULT_SETTINGS, ...getUpscaleModePatch('quality') };
+    expect(quality.qualityMode).toBe(true);
+    expect(quality.tta).toBe(true);
+    expect(quality.tileOverlap).toBe(64);
+    expect(quality.onnxTileSize).toBe(256);
+    expect(quality.onnxOverlap).toBe(32);
+    expect(quality.autoMode).toBe(false);
+    expect(quality.ensembleEnabled).toBe(false);
+    expect(detectUpscaleMode(quality, 'ncnn')).toBe('quality');
+    expect(detectUpscaleMode(quality, 'onnx')).toBe('quality');
+
+    // Auto preset clears quality/TTA/ensemble so Auto Mode runs its smart 2-model blend quickly
+    const auto = { ...quality, ...getUpscaleModePatch('auto') };
+    expect(auto.autoMode).toBe(true);
+    expect(auto.qualityMode).toBe(false);
+    expect(auto.tta).toBe(false);
+    expect(detectUpscaleMode(auto, 'ncnn')).toBe('auto');
+    expect(detectUpscaleMode(auto, 'onnx')).toBe('auto');
+
+    // Fast preset resets back from Auto or Quality cleanly
+    const fast = { ...auto, ...getUpscaleModePatch('fast') };
+    expect(detectUpscaleMode(fast, 'ncnn')).toBe('fast');
+    expect(detectUpscaleMode(fast, 'onnx')).toBe('fast');
+
+    // Manual advanced tweaks surface as Custom
+    expect(detectUpscaleMode({ ...fast, shiftedPass: true }, 'ncnn')).toBe('custom');
+    expect(detectUpscaleMode({ ...fast, ensembleEnabled: true }, 'onnx')).toBe('custom');
+    expect(detectUpscaleMode({ ...fast, tta: true }, 'ncnn')).toBe('custom');
+    expect(detectUpscaleMode({ ...fast, onnxTileSize: 192 }, 'onnx')).toBe('custom');
+
+    // All mode patch keys survive pickJobConfigOverride for per-image overrides
+    const patch = getUpscaleModePatch('quality');
+    expect(pickJobConfigOverride(patch)).toEqual(patch);
   });
 });

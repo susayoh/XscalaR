@@ -4,10 +4,12 @@ import {
   clampJpgQuality,
   computeJobOutputPath,
   DEFAULT_SETTINGS,
+  detectUpscaleMode,
   effectiveModelLabel,
   effectiveScale,
   formatBytes,
   formatOutputName,
+  getUpscaleModePatch,
   hasJobConfigOverride,
   isEnsembleActive,
   normalizeThreads,
@@ -15,6 +17,7 @@ import {
   removeCompleted,
   reorderItems,
   resolveJobSettings,
+  UPSCALE_MODE_INFO,
 } from './lib/engine';
 import type { Format, HistoryEntry, Settings } from './lib/engine';
 import {
@@ -90,6 +93,13 @@ export default function App() {
   const [logCollapsed, setLogCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('xscalar.logCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('xscalar.advancedOpen') === '1';
     } catch {
       return false;
     }
@@ -792,9 +802,25 @@ export default function App() {
   }, [installedNcnnIds, activeCfg.model]);
 
   const activeEngine = engineForModel(activeCfg.model, settings.customOnnxModels || []);
+  const activeMode = detectUpscaleMode(activeCfg, activeEngine);
   const activeModelSpec = resolveModel(activeCfg.model, settings.customOnnxModels || []);
   const activeOnnxStatus = onnxModels.find((m) => m.id === activeCfg.model);
   const engineBadgeReady = activeEngine === 'onnx' ? true : engineExists;
+  const activeEngineLabel =
+    activeEngine === 'onnx'
+      ? `ONNX · ${activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
+      : 'NCNN/Vulkan';
+  const toggleAdvanced = useCallback(() => {
+    setAdvancedOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('xscalar.advancedOpen', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const finalScale = effectiveScale(activeCfg);
   const scaleLabel = activeCfg.postDownscale ? '4x→2x' : `${activeCfg.scale}x`;
@@ -828,11 +854,9 @@ export default function App() {
           Xscala<span className="text-[#D97757]">R</span>
         </span>
         <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/15 border border-[#D4A853]/50 text-[10px] font-mono text-[#D4A853]">
-          {activeCfg.autoMode
-            ? 'Auto Mode · Edge Blend + Judge'
-            : activeEngine === 'onnx'
-              ? `ONNX Runtime · ${activeCfg.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
-              : 'Real-ESRGAN · NCNN/Vulkan'}
+          {activeMode === 'auto'
+            ? 'Auto · Edge Blend + Judge'
+            : `${activeMode === 'quality' ? 'Quality' : activeMode === 'fast' ? 'Fast' : 'Custom'} · ${activeEngineLabel}`}
         </span>
         <button
           onClick={() => setSettingsOpen(true)}
@@ -1115,23 +1139,179 @@ export default function App() {
           )}
 
           <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-3' : 'space-y-3'}>
-          <div className="p-2 rounded-md bg-[#1A1917] border border-[#2A2824] space-y-1">
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={activeCfg.autoMode}
-                onChange={(e) => updateCfg({ autoMode: e.target.checked })}
-                className="accent-[#D4A853] w-3.5 h-3.5"
-              />
-              <span className="text-[11px] font-semibold text-[#D4A853]">Auto Mode (Smart Blend)</span>
-            </label>
-            {activeCfg.autoMode && (
-              <p className="text-[9.5px] font-mono text-[#A6A29A] leading-snug">
-                Analyzes image & faces, pairs best 2 fast models, edge-masks detail vs skin/sky, restores faces if detected, and scores quality.
-              </p>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className={labelCls}>Mode</span>
+              {activeMode === 'custom' && (
+                <span className="text-[9.5px] font-mono px-1.5 py-px rounded bg-[#22211E] border border-[#312F2B] text-[#A6A29A]">
+                  Custom
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-3 rounded-md overflow-hidden border border-[#2A2824] bg-[#1A1917]">
+              {(['fast', 'quality', 'auto'] as const).map((m, idx) => {
+                const selected = activeMode === m;
+                const activeCls =
+                  m === 'auto'
+                    ? 'bg-[#D4A853]/20 text-[#D4A853] font-semibold'
+                    : m === 'quality'
+                      ? 'bg-[#D97757]/20 text-[#D97757] font-semibold'
+                      : 'bg-[#6B9E78]/20 text-[#6B9E78] font-semibold';
+                return (
+                  <button
+                    key={m}
+                    onClick={() => updateCfg(getUpscaleModePatch(m))}
+                    className={`py-1.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                      idx > 0 ? 'border-l border-[#2A2824]' : ''
+                    } ${selected ? activeCls : 'text-[#A6A29A] hover:text-[#ECEAE4]'}`}
+                  >
+                    {UPSCALE_MODE_INFO[m].label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[10px] text-[#A6A29A] leading-snug">
+              {activeMode === 'custom'
+                ? 'Custom advanced settings active. Pick Fast, Quality, or Auto above to simplify.'
+                : UPSCALE_MODE_INFO[activeMode].summary}
+            </p>
+            {activeMode !== 'auto' && activeModelSpec && (
+              <div className="text-[9.5px] font-mono text-[#6E6A63] truncate" title={activeModelSpec.displayName}>
+                Model: {activeModelSpec.displayName}
+              </div>
+            )}
+            {activeMode !== 'auto' &&
+              activeEngine === 'ncnn' &&
+              installedNcnnIds !== null &&
+              !installedNcnnIds.includes(activeCfg.model) && (
+                <button
+                  onClick={() => setAdvancedOpen(true)}
+                  className="text-left w-full px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug cursor-pointer"
+                >
+                  ⚠ Model missing — open Advanced to pick an installed model.
+                </button>
+              )}
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between">
+              <div className={labelCls}>Scale</div>
+              {activeCfg.postDownscale && (
+                <button
+                  onClick={() => updateCfg({ postDownscale: false })}
+                  title="Click to turn off 4x→2x post-downscale"
+                  className="text-[9.5px] font-mono px-1.5 py-px rounded bg-[#D97757]/15 border border-[#D97757]/40 text-[#D97757] hover:bg-[#D97757]/25 cursor-pointer"
+                >
+                  4x→2x ×
+                </button>
+              )}
+            </div>
+            <div className="flex gap-1 mt-1">
+              {([2, 3, 4] as const).map((s) => (
+                <button
+                  key={s}
+                  onClick={() => updateCfg({ scale: s, postDownscale: false })}
+                  className={`flex-1 py-1 rounded-md text-[11px] font-mono border cursor-pointer ${
+                    !activeCfg.postDownscale && activeCfg.scale === s
+                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  {s}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className={labelCls}>Format</div>
+            <select
+              className={fieldCls + ' mt-1'}
+              value={activeCfg.format}
+              onChange={(e) => updateCfg({ format: e.target.value as Format })}
+            >
+              <option value="png">png</option>
+              <option value="jpg">jpg</option>
+              <option value="webp">webp</option>
+            </select>
+            {activeCfg.format === 'jpg' && (
+              <div className="mt-2 space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#A6A29A]">
+                  <span>JPG quality</span>
+                  <span className="text-[#ECEAE4]">{clampJpgQuality(activeCfg.jpgQuality)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={50}
+                  max={100}
+                  step={1}
+                  value={clampJpgQuality(activeCfg.jpgQuality)}
+                  onChange={(e) => updateCfg({ jpgQuality: clampJpgQuality(Number(e.target.value)) })}
+                  className="w-full accent-[#D97757] cursor-pointer"
+                />
+              </div>
             )}
           </div>
 
+          <div>
+            <div className={labelCls}>Output</div>
+            <div className="text-[10px] font-mono text-[#A6A29A] break-all mt-1">
+              {activeCfg.outputDir || 'same folder as input'}
+            </div>
+            <div
+              className="text-[10px] font-mono text-[#6B9E78] truncate mt-0.5"
+              title={previewFilename}
+            >
+              {previewFilename}
+            </div>
+            <div className="flex gap-1 mt-1.5">
+              <button
+                className={btn + ' flex-1 justify-center'}
+                onClick={() => void bridge()?.pickFolder().then((p) => p && updateCfg({ outputDir: p }))}
+              >
+                Folder…
+              </button>
+              <button
+                className={btn}
+                disabled={!activeCfg.outputDir}
+                onClick={() => updateCfg({ outputDir: '' })}
+              >
+                Reset
+              </button>
+            </div>
+            <label className="flex items-center gap-2 mt-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={activeCfg.skipExisting}
+                onChange={(e) => updateCfg({ skipExisting: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#A6A29A]">Skip existing outputs</span>
+            </label>
+          </div>
+
+          <div className="border-t border-[#2A2824] pt-2.5">
+            <button
+              type="button"
+              onClick={toggleAdvanced}
+              className="w-full flex items-center justify-between text-[10.5px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer select-none py-0.5"
+            >
+              <span>{advancedOpen ? '▾' : '▸'} Advanced settings</span>
+              {!advancedOpen && (
+                <span className="text-[9.5px] text-[#6E6A63]">
+                  {[
+                    activeEngine === 'onnx' ? 'ONNX' : 'NCNN',
+                    activeCfg.ensembleEnabled && !activeCfg.autoMode ? 'Blend' : null,
+                    activeCfg.faceRestore ? 'Face' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              )}
+            </button>
+
+            {advancedOpen && (
+              <div className="mt-2.5 space-y-3">
           <div className={activeCfg.autoMode ? 'opacity-50 space-y-3' : 'space-y-3'}>
           <div>
             <div className={labelCls}>Engine</div>
@@ -1249,69 +1429,15 @@ export default function App() {
           </div>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between">
-              <div className={labelCls}>Scale</div>
-              {activeCfg.postDownscale && (
-                <span className="text-[10px] font-mono text-[#D97757]">4x→2x</span>
-              )}
-            </div>
-            <div className="flex gap-1 mt-1">
-              {([2, 3, 4] as const).map((s) => (
-                <button
-                  key={s}
-                  disabled={activeCfg.postDownscale}
-                  onClick={() => updateCfg({ scale: s })}
-                  className={`flex-1 py-1 rounded-md text-[11px] font-mono border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                    !activeCfg.postDownscale && activeCfg.scale === s
-                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
-                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A] hover:text-[#ECEAE4]'
-                  }`}
-                >
-                  {s}x
-                </button>
-              ))}
-            </div>
-            <label className="flex items-center gap-2 mt-1.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={activeCfg.postDownscale}
-                onChange={(e) => updateCfg({ postDownscale: e.target.checked })}
-                className="accent-[#D97757] w-3.5 h-3.5"
-              />
-              <span className="text-[11px] text-[#A6A29A]">4x → 2x post-downscale</span>
-            </label>
-          </div>
-
-          <div>
-            <div className={labelCls}>Format</div>
-            <select
-              className={fieldCls + ' mt-1'}
-              value={activeCfg.format}
-              onChange={(e) => updateCfg({ format: e.target.value as Format })}
-            >
-              <option value="png">png</option>
-              <option value="jpg">jpg</option>
-              <option value="webp">webp</option>
-            </select>
-            {activeCfg.format === 'jpg' && (
-              <div className="mt-2 space-y-1">
-                <div className="flex items-center justify-between text-[10px] font-mono text-[#A6A29A]">
-                  <span>JPG quality</span>
-                  <span className="text-[#ECEAE4]">{clampJpgQuality(activeCfg.jpgQuality)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={50}
-                  max={100}
-                  step={1}
-                  value={clampJpgQuality(activeCfg.jpgQuality)}
-                  onChange={(e) => updateCfg({ jpgQuality: clampJpgQuality(Number(e.target.value)) })}
-                  className="w-full accent-[#D97757] cursor-pointer"
-                />
-              </div>
-            )}
-          </div>
+          <label className="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={activeCfg.postDownscale}
+              onChange={(e) => updateCfg({ postDownscale: e.target.checked })}
+              className="accent-[#D97757] w-3.5 h-3.5"
+            />
+            <span className="text-[11px] text-[#A6A29A]">4x → 2x post-downscale</span>
+          </label>
 
           {activeEngine === 'onnx' ? (
             <div>
@@ -1325,32 +1451,6 @@ export default function App() {
                   <option value="dml">DirectML (GPU)</option>
                   <option value="cpu">CPU fallback</option>
                 </select>
-              </div>
-              <div className="flex gap-1 mt-1.5">
-                <button
-                  onClick={() =>
-                    updateCfg({ onnxTileSize: ONNX_PRESETS.quality.tileSize, onnxOverlap: ONNX_PRESETS.quality.overlap })
-                  }
-                  className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                    activeCfg.onnxTileSize === 256 && activeCfg.onnxOverlap === 32
-                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
-                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
-                  }`}
-                >
-                  Quality
-                </button>
-                <button
-                  onClick={() =>
-                    updateCfg({ onnxTileSize: ONNX_PRESETS.fast.tileSize, onnxOverlap: ONNX_PRESETS.fast.overlap })
-                  }
-                  className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                    activeCfg.onnxTileSize === 384 && activeCfg.onnxOverlap === 16
-                      ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
-                      : 'bg-[#22211E] border-[#312F2B] text-[#A6A29A]'
-                  }`}
-                >
-                  Fast
-                </button>
               </div>
               <div className="flex flex-wrap gap-1 mt-1.5">
                 {ONNX_TILE_OPTIONS.map((t) => (
@@ -1604,42 +1704,8 @@ export default function App() {
               </div>
             )}
           </div>
-
-          <div>
-            <div className={labelCls}>Output</div>
-            <div className="text-[10px] font-mono text-[#A6A29A] break-all mt-1">
-              {activeCfg.outputDir || 'same folder as input'}
-            </div>
-            <div
-              className="text-[10px] font-mono text-[#6B9E78] truncate mt-0.5"
-              title={previewFilename}
-            >
-              {previewFilename}
-            </div>
-            <div className="flex gap-1 mt-1.5">
-              <button
-                className={btn + ' flex-1 justify-center'}
-                onClick={() => void bridge()?.pickFolder().then((p) => p && updateCfg({ outputDir: p }))}
-              >
-                Folder…
-              </button>
-              <button
-                className={btn}
-                disabled={!activeCfg.outputDir}
-                onClick={() => updateCfg({ outputDir: '' })}
-              >
-                Reset
-              </button>
-            </div>
-            <label className="flex items-center gap-2 mt-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={activeCfg.skipExisting}
-                onChange={(e) => updateCfg({ skipExisting: e.target.checked })}
-                className="accent-[#D97757] w-3.5 h-3.5"
-              />
-              <span className="text-[11px] text-[#A6A29A]">Skip existing outputs</span>
-            </label>
+              </div>
+            )}
           </div>
           </div>
         </aside>

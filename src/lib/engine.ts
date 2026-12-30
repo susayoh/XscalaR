@@ -1,5 +1,6 @@
 import type { QualityScorecard } from './auto-mode';
 import type { FaceRestoreModelId } from './face-restore';
+import { ONNX_PRESETS } from './models';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
 export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'ultrasharp-4x', '4xNomos8kSC', '4xLSDIRplusC', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
@@ -137,6 +138,22 @@ export const TILE_PRESETS = [0, 64, 100, 128, 200, 256, 512] as const;
 export const OVERLAP_PRESETS = [64, 96, 128] as const;
 export const THREAD_PRESETS = ['1:1:1', '1:2:2', '2:2:2', '4:4:4'] as const;
 
+export type UpscaleMode = 'fast' | 'quality' | 'auto' | 'custom';
+
+export const FAST_MODE_PRESET = {
+  tileSize: 256,
+  tileOverlap: 32,
+  threads: '1:1:1',
+  tta: false,
+  overlappedTiling: true,
+  shiftedPass: false,
+  qualityMode: false,
+  ensembleEnabled: false,
+  autoMode: false,
+  onnxTileSize: ONNX_PRESETS.fast.tileSize,
+  onnxOverlap: ONNX_PRESETS.fast.overlap,
+} as const;
+
 export const QUALITY_MODE_PRESET = {
   cropSize: 256,
   tileOverlap: 64,
@@ -144,6 +161,111 @@ export const QUALITY_MODE_PRESET = {
   threads: '1:1:1',
   tta: true,
 } as const;
+
+export const UPSCALE_MODE_INFO: Record<
+  Exclude<UpscaleMode, 'custom'>,
+  { label: string; summary: string }
+> = {
+  fast: {
+    label: 'Fast',
+    summary: 'Quick single pass with smaller overlap and no TTA — best for speed and 4 GB GPUs.',
+  },
+  quality: {
+    label: 'Quality',
+    summary: 'Higher detail with deeper overlap and TTA (or smaller ONNX tiles) — slower.',
+  },
+  auto: {
+    label: 'Auto',
+    summary: 'Analyzes each image & faces, smart-blends two models, and scores the output.',
+  },
+};
+
+export function getUpscaleModePatch(mode: Exclude<UpscaleMode, 'custom'>): JobConfigOverride {
+  if (mode === 'auto') {
+    return {
+      autoMode: true,
+      qualityMode: false,
+      overlappedTiling: true,
+      tileOverlap: FAST_MODE_PRESET.tileOverlap,
+      tileSize: FAST_MODE_PRESET.tileSize,
+      threads: FAST_MODE_PRESET.threads,
+      tta: false,
+      shiftedPass: false,
+      ensembleEnabled: false,
+      onnxTileSize: ONNX_PRESETS.fast.tileSize,
+      onnxOverlap: ONNX_PRESETS.fast.overlap,
+    };
+  }
+  if (mode === 'quality') {
+    return {
+      autoMode: false,
+      qualityMode: true,
+      overlappedTiling: true,
+      tileOverlap: QUALITY_MODE_PRESET.tileOverlap,
+      tileSize: QUALITY_MODE_PRESET.tileSize,
+      threads: QUALITY_MODE_PRESET.threads,
+      tta: QUALITY_MODE_PRESET.tta,
+      shiftedPass: false,
+      ensembleEnabled: false,
+      onnxTileSize: ONNX_PRESETS.quality.tileSize,
+      onnxOverlap: ONNX_PRESETS.quality.overlap,
+    };
+  }
+  return {
+    autoMode: false,
+    qualityMode: false,
+    overlappedTiling: FAST_MODE_PRESET.overlappedTiling,
+    tileOverlap: FAST_MODE_PRESET.tileOverlap,
+    tileSize: FAST_MODE_PRESET.tileSize,
+    threads: FAST_MODE_PRESET.threads,
+    tta: FAST_MODE_PRESET.tta,
+    shiftedPass: FAST_MODE_PRESET.shiftedPass,
+    ensembleEnabled: FAST_MODE_PRESET.ensembleEnabled,
+    onnxTileSize: FAST_MODE_PRESET.onnxTileSize,
+    onnxOverlap: FAST_MODE_PRESET.onnxOverlap,
+  };
+}
+
+export function detectUpscaleMode(
+  s: Pick<
+    Settings,
+    | 'autoMode'
+    | 'qualityMode'
+    | 'tta'
+    | 'shiftedPass'
+    | 'ensembleEnabled'
+    | 'overlappedTiling'
+    | 'tileOverlap'
+    | 'onnxTileSize'
+    | 'onnxOverlap'
+  >,
+  engine: EngineKind,
+): UpscaleMode {
+  if (s.autoMode) return 'auto';
+  if (s.ensembleEnabled || s.shiftedPass) return 'custom';
+  if (engine === 'onnx') {
+    if (
+      !s.qualityMode &&
+      s.onnxTileSize === ONNX_PRESETS.fast.tileSize &&
+      s.onnxOverlap === ONNX_PRESETS.fast.overlap
+    ) {
+      return 'fast';
+    }
+    if (
+      s.qualityMode &&
+      s.onnxTileSize === ONNX_PRESETS.quality.tileSize &&
+      s.onnxOverlap === ONNX_PRESETS.quality.overlap
+    ) {
+      return 'quality';
+    }
+    return 'custom';
+  }
+  if (s.qualityMode) return 'quality';
+  if (!s.tta && (!s.overlappedTiling || s.tileOverlap <= FAST_MODE_PRESET.tileOverlap)) {
+    return 'fast';
+  }
+  return 'custom';
+}
 
 export interface Settings {
   exePath: string;
@@ -203,12 +325,12 @@ export const DEFAULT_SETTINGS: Settings = {
   tta: false,
   threads: '1:1:1',
   overlappedTiling: true,
-  tileOverlap: 64,
+  tileOverlap: 32,
   qualityMode: false,
   shiftedPass: false,
   lastTileByGpuModel: {},
-  onnxTileSize: 256,
-  onnxOverlap: 32,
+  onnxTileSize: ONNX_PRESETS.fast.tileSize,
+  onnxOverlap: ONNX_PRESETS.fast.overlap,
   onnxProvider: 'dml',
   onnxAllowFp16: false,
   customOnnxModels: [],
