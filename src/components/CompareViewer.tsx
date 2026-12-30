@@ -12,6 +12,8 @@ interface CompareViewerProps {
   baseName?: string;
   status?: string;
   compact?: boolean;
+  zenMode?: boolean;
+  onToggleZen?: () => void;
   onOpenCropPreview?: () => void;
   onExportNotice?: (msg: string) => void;
   onCopyOutput?: () => void;
@@ -214,6 +216,8 @@ export function CompareViewer({
   baseName,
   status,
   compact,
+  zenMode = false,
+  onToggleZen,
   onOpenCropPreview,
   onExportNotice,
   onCopyOutput,
@@ -222,6 +226,23 @@ export function CompareViewer({
   const [split, setSplit] = useState(50);
   const [sideBySide, setSideBySide] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [zenBarVisible, setZenBarVisible] = useState(false);
+  const zenHideTimerRef = useRef<number | null>(null);
+
+  // Flash the minimal toolbar briefly on entering Zen Mode so Exit is obvious, then auto-hide
+  useEffect(() => {
+    if (!zenMode) {
+      setZenBarVisible(false);
+      if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+      return;
+    }
+    setZenBarVisible(true);
+    if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+    zenHideTimerRef.current = window.setTimeout(() => setZenBarVisible(false), 1800);
+    return () => {
+      if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+    };
+  }, [zenMode]);
   const [exportPopoverPos, setExportPopoverPos] = useState<{ top: number; right: number }>({ top: 96, right: 260 });
   const [exportFormat, setExportFormat] = useState<'png' | 'jpg'>('png');
   const [exportLabels, setExportLabels] = useState(true);
@@ -1072,9 +1093,37 @@ export function CompareViewer({
       : null;
 
   return (
-    <div className="flex-1 flex flex-col min-w-0 min-h-0">
+    <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+      {/* In Zen Mode, show a clean floating toolbar ONLY when hovering near the top edge (or briefly on enter) */}
+      {zenMode && (
+        <div
+          onPointerEnter={() => {
+            if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+            setZenBarVisible(true);
+          }}
+          className="absolute top-0 left-0 right-0 h-10 z-30"
+        />
+      )}
       <div
-        className={`flex items-center gap-1 ${compact ? 'px-2 py-1' : 'px-2.5 py-1.5'} border-b border-[#2A2824] bg-[#181715] overflow-x-auto flex-nowrap`}
+        onPointerEnter={() => {
+          if (zenMode) {
+            if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+            setZenBarVisible(true);
+          }
+        }}
+        onPointerLeave={() => {
+          if (zenMode) {
+            if (zenHideTimerRef.current) window.clearTimeout(zenHideTimerRef.current);
+            zenHideTimerRef.current = window.setTimeout(() => setZenBarVisible(false), 600);
+          }
+        }}
+        className={`flex items-center gap-1 ${compact ? 'px-2 py-1' : 'px-2.5 py-1.5'} border-b border-[#2A2824] bg-[#181715] overflow-x-auto flex-nowrap ${
+          zenMode
+            ? `absolute top-0 left-0 right-0 z-40 bg-[#181715]/92 transition-all duration-200 ${
+                zenBarVisible || exportOpen ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0 pointer-events-none'
+              }`
+            : ''
+        }`}
       >
         <span className="text-[10px] font-mono uppercase tracking-wider text-[#D97757] font-semibold mr-0.5 shrink-0 hidden 2xl:inline">
           Preview
@@ -1248,6 +1297,16 @@ export function CompareViewer({
             Explorer
           </button>
         )}
+        {onToggleZen && (
+          <button
+            className={zenMode ? activeBtnCls : btnCls}
+            disabled={!beforeSrc}
+            onClick={onToggleZen}
+            title={zenMode ? 'Exit distraction-free view (F or Esc)' : 'View image without sidebars or logs (F)'}
+          >
+            {zenMode ? 'Exit Full' : 'Full View'}
+          </button>
+        )}
       </div>
 
       <div
@@ -1383,13 +1442,13 @@ export function CompareViewer({
           </div>
         </div>
 
-        {/* Corner hint overlays */}
-        {beforeSrc && !afterSrc && (
+        {/* Corner hint overlays (hidden in distraction-free Full View mode) */}
+        {!zenMode && beforeSrc && !afterSrc && (
           <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-            Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
+            F full view · Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
           </span>
         )}
-        {beforeSrc && afterSrc && !sideBySide && (
+        {beforeSrc && afterSrc && !sideBySide && !zenMode && (
           <>
             <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
               Before
@@ -1398,13 +1457,13 @@ export function CompareViewer({
               After · {scaleLabel}
             </span>
             <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-              Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
+              F full view · Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
             </span>
           </>
         )}
-        {beforeSrc && afterSrc && sideBySide && (
+        {beforeSrc && afterSrc && sideBySide && !zenMode && (
           <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-            Z loupe · Synced zoom & pan · Double-click zoom at cursor
+            F full view · Z loupe · Synced zoom & pan · Double-click zoom at cursor
           </span>
         )}
       </div>

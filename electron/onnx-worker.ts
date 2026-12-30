@@ -4,6 +4,7 @@ import * as path from 'path';
 import { parentPort, workerData } from 'worker_threads';
 import {
   computePixelStats,
+  computeTargetOutputSize,
   computeTileGrid,
   downscaleHalfSize,
   featherAlpha,
@@ -27,6 +28,7 @@ export interface OnnxWorkerInput {
   preferredProvider: OnnxProvider;
   tileSize: number;
   overlap: number;
+  targetScale?: 2 | 3 | 4;
   postDownscale: boolean;
   format: 'png' | 'jpg' | 'webp';
   jpgQuality: number;
@@ -422,7 +424,16 @@ async function run() {
       throw new Error(`ONNX stitched output invalid: ${stitchedIssue}`);
     }
 
-    const finalDim = postDownscale && scale === 4 ? downscaleHalfSize(outW, outH) : { width: outW, height: outH };
+    const desiredScale: 2 | 3 | 4 = postDownscale ? 2 : (input.targetScale ?? scale);
+    const finalDim =
+      desiredScale === scale
+        ? { width: outW, height: outH }
+        : postDownscale && scale === 4 && desiredScale === 2
+          ? downscaleHalfSize(outW, outH)
+          : computeTargetOutputSize(inW, inH, desiredScale);
+    if (desiredScale !== scale) {
+      sendLog(`Resizing ONNX ${scale}x (${outW}×${outH}) → ${desiredScale}x (${finalDim.width}×${finalDim.height}) via Lanczos3`);
+    }
     let pipeline: import('sharp').Sharp;
 
     if (hasAlpha && alphaPlane) {

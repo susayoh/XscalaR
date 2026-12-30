@@ -12,9 +12,11 @@ import {
   clampJpgQuality,
   clampOverlap,
   computeOverallBatchProgress,
+  computeTargetOutputSize,
   CropPreviewVariant,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
+  effectiveScale,
   formatDuration,
   gpuModelKey,
   HistoryEntry,
@@ -432,65 +434,39 @@ function loadSettingsWithAutoDetect(): Settings {
   return settings;
 }
 
-async function encodeWebpFromPng(pngDataUrl: string, targetW: number, targetH: number): Promise<Buffer> {
-  if (!win || win.isDestroyed()) {
-    throw new Error('Cannot encode WebP without an active window.');
-  }
-  const encoded: string = await win.webContents.executeJavaScript(`
-    (async () => {
-      const img = new Image();
-      img.src = ${JSON.stringify(pngDataUrl)};
-      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; });
-      const canvas = document.createElement('canvas');
-      canvas.width = ${targetW};
-      canvas.height = ${targetH};
-      const ctx = canvas.getContext('2d');
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, ${targetW}, ${targetH});
-      return canvas.toDataURL('image/webp', 0.92);
-    })()
-  `);
-  const base64 = encoded.replace(/^data:image\/webp;base64,/, '');
-  return Buffer.from(base64, 'base64');
-}
-
 async function postProcessOutput(
   tempPngPath: string,
   finalOutputPath: string,
   settings: Settings,
   alreadyDownscaled: boolean,
+  targetSize?: { width: number; height: number },
 ): Promise<void> {
-  if (settings.format === 'png' && (alreadyDownscaled || !settings.postDownscale)) {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const sharp = require('sharp');
+  const meta = await sharp(tempPngPath).metadata();
+  const srcW = meta.width || 0;
+  const srcH = meta.height || 0;
+  const shouldHalf = settings.postDownscale && !alreadyDownscaled && !targetSize;
+  const desired = targetSize ?? (shouldHalf && srcW > 0 ? downscaleHalfSize(srcW, srcH) : { width: srcW, height: srcH });
+  const needsResize = srcW > 0 && srcH > 0 && (desired.width !== srcW || desired.height !== srcH);
+
+  if (settings.format === 'png' && !needsResize) {
     fs.mkdirSync(path.dirname(finalOutputPath), { recursive: true });
     fs.copyFileSync(tempPngPath, finalOutputPath);
     return;
   }
 
-  let img = nativeImage.createFromPath(tempPngPath);
-  if (img.isEmpty()) {
-    throw new Error('Failed to decode intermediate PNG for post-processing');
+  let pipeline = sharp(tempPngPath);
+  if (needsResize) {
+    pipeline = pipeline.resize(desired.width, desired.height, { kernel: 'lanczos3' });
   }
-  const size = img.getSize();
-  const shouldDownscale = settings.postDownscale && !alreadyDownscaled;
-  const target = shouldDownscale ? downscaleHalfSize(size.width, size.height) : size;
-
-  if (settings.format === 'webp') {
-    const pngDataUrl = `data:image/png;base64,${fs.readFileSync(tempPngPath).toString('base64')}`;
-    const webpBuf = await encodeWebpFromPng(pngDataUrl, target.width, target.height);
-    fs.writeFileSync(finalOutputPath, webpBuf);
-    return;
-  }
-
-  if (shouldDownscale) {
-    img = img.resize({ width: target.width, height: target.height, quality: 'best' });
-  }
-
+  fs.mkdirSync(path.dirname(finalOutputPath), { recursive: true });
   if (settings.format === 'jpg') {
-    const quality = clampJpgQuality(settings.jpgQuality);
-    fs.writeFileSync(finalOutputPath, img.toJPEG(quality));
+    await pipeline.flatten({ background: { r: 0, g: 0, b: 0 } }).jpeg({ quality: clampJpgQuality(settings.jpgQuality), mozjpeg: false }).toFile(finalOutputPath);
+  } else if (settings.format === 'webp') {
+    await pipeline.webp({ quality: 92 }).toFile(finalOutputPath);
   } else {
-    fs.writeFileSync(finalOutputPath, img.toPNG());
+    await pipeline.png({ compressionLevel: 6 }).toFile(finalOutputPath);
   }
 }
 
@@ -576,6 +552,7 @@ async function executeModelTarget(
         preferredProvider: modelSettings.onnxProvider || 'dml',
         tileSize: modelSettings.onnxTileSize || 256,
         overlap: modelSettings.onnxOverlap ?? 32,
+        targetScale: effectiveScale(modelSettings),
         postDownscale: modelSettings.postDownscale,
         format: modelSettings.format,
         jpgQuality: modelSettings.jpgQuality,
@@ -614,9 +591,13 @@ async function executeModelTarget(
     };
   }
 
-  // Existing NCNN/Vulkan path (unchanged)
-  const engineScale: 2 | 3 | 4 = modelSettings.postDownscale ? 4 : modelSettings.scale;
-  const usePost = needsPostProcess(modelSettings);
+  // NCNN/Vulkan path: always run native model scale (4x) to avoid realesrgan-ncnn-vulkan
+  // segfaulting on -s 3 with 4x .param models, then Lanczos3-resize to exact 2x/3x target.
+  const desiredScale: 2 | 3 | 4 = effectiveScale(modelSettings);
+  const nativeScale: 2 | 3 | 4 = spec?.scale ?? 4;
+  const engineScale: 2 | 3 | 4 = nativeScale;
+  const needsScaleResize = desiredScale !== engineScale;
+  const usePost = needsPostProcess(modelSettings) || needsScaleResize;
   const useTemp = usePost || modelSettings.overlappedTiling || modelSettings.qualityMode;
   const tempEngineOutput = useTemp
     ? path.join(os.tmpdir(), `xscalar-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
@@ -691,13 +672,20 @@ async function executeModelTarget(
     }
 
     if (useTemp) {
+      const srcImgSize = nativeImage.createFromPath(job.input).getSize();
+      const targetSize =
+        srcImgSize.width > 0 && srcImgSize.height > 0
+          ? computeTargetOutputSize(srcImgSize.width, srcImgSize.height, desiredScale)
+          : undefined;
       const notes: string[] = [];
-      if (modelSettings.postDownscale && !alreadyDownscaled) notes.push('4x→2x downscale');
+      if (needsScaleResize || (modelSettings.postDownscale && !alreadyDownscaled)) {
+        notes.push(`${engineScale}x→${desiredScale}x Lanczos3`);
+      }
       if (modelSettings.format === 'jpg') notes.push(`JPG quality ${modelSettings.jpgQuality}%`);
       if (notes.length) {
         callbacks.onLog(`Post-processing (${notes.join(', ')}) → ${job.output}`);
       }
-      await postProcessOutput(tempEngineOutput, job.output, modelSettings, alreadyDownscaled);
+      await postProcessOutput(tempEngineOutput, job.output, modelSettings, alreadyDownscaled, targetSize);
     }
 
     if (!fs.existsSync(job.output)) {

@@ -1351,6 +1351,8 @@ export function SettingsModal({
                 <span>Nudge slider (Shift=10%)</span>
                 <span className="text-[#ECEAE4]">Z</span>
                 <span>Toggle loupe (2x–8x)</span>
+                <span className="text-[#ECEAE4]">F / F11</span>
+                <span>Full distraction-free view</span>
                 <span className="text-[#ECEAE4]">Double-click</span>
                 <span>Zoom at cursor / Fit</span>
                 <span className="text-[#ECEAE4]">Esc</span>

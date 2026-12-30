@@ -665,6 +665,17 @@ export function downscaleHalfSize(width: number, height: number): { width: numbe
   };
 }
 
+export function computeTargetOutputSize(
+  inWidth: number,
+  inHeight: number,
+  targetScale: 2 | 3 | 4,
+): { width: number; height: number } {
+  return {
+    width: Math.max(1, Math.round(inWidth * targetScale)),
+    height: Math.max(1, Math.round(inHeight * targetScale)),
+  };
+}
+
 export type JobStatus = 'queued' | 'running' | 'done' | 'skipped' | 'error' | 'cancelled';
 
 export interface ImageStat {

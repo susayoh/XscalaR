@@ -62,6 +62,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cropPreviewOpen, setCropPreviewOpen] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
   const [engineExists, setEngineExists] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<EngineDownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
@@ -671,6 +672,8 @@ export default function App() {
   // Global keyboard shortcuts & paste
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = Boolean(target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
       if (e.ctrlKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void bridge()?.pickFiles().then((p) => p && addPaths(p));
@@ -680,8 +683,14 @@ export default function App() {
       } else if (e.ctrlKey && e.key === 'Enter') {
         e.preventDefault();
         if (!settingsOpen) void runAll();
+      } else if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key.toLowerCase() === 'f' || e.key === 'F11')) {
+        if (!settingsOpen && !cropPreviewOpen && itemsRef.current.length > 0) {
+          e.preventDefault();
+          setZenMode((z) => !z);
+        }
       } else if (e.key === 'Escape') {
         if (settingsOpen) setSettingsOpen(false);
+        else if (zenMode) setZenMode(false);
         else if (running) void bridge()?.cancelQueue();
       }
     };
@@ -696,7 +705,7 @@ export default function App() {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('paste', onPaste);
     };
-  }, [addPaths, runAll, running, settingsOpen]);
+  }, [addPaths, cropPreviewOpen, runAll, running, settingsOpen, zenMode]);
 
   const sel = useMemo(() => items.find((i) => i.id === selected) || items[0] || null, [items, selected]);
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
@@ -804,7 +813,8 @@ export default function App() {
         if (b) void addPaths([...e.dataTransfer.files].map((f) => b.pathForFile(f)));
       }}
     >
-      {/* Header */}
+      {/* Header (hidden in distraction-free Full View mode) */}
+      {!zenMode && (
       <header
         className={`flex items-center gap-2 ${compact ? 'px-2.5 py-1.5' : 'px-3 py-2'} bg-[#141311] border-b border-[#2A2824] shrink-0`}
       >
@@ -883,9 +893,11 @@ export default function App() {
           Settings
         </button>
       </header>
+      )}
 
       {/* Main 3-pane workspace */}
       <div className="flex-1 flex min-h-0">
+        {!zenMode && (
         <QueueSidebar
           items={items}
           selectedId={sel?.id ?? null}
@@ -929,6 +941,7 @@ export default function App() {
           }}
           onClearHistory={() => void bridge()?.clearHistory().then(setHistory)}
         />
+        )}
 
         {/* Center preview + log */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -942,6 +955,8 @@ export default function App() {
             baseName={sel ? basename(sel.input) : undefined}
             status={sel?.status}
             compact={compact}
+            zenMode={zenMode}
+            onToggleZen={() => setZenMode((z) => !z)}
             onOpenCropPreview={sel ? () => setCropPreviewOpen(true) : undefined}
             onExportNotice={showNotice}
             onCopyOutput={
@@ -956,6 +971,8 @@ export default function App() {
           />
 
           {/* Draggable splitter to resize Engine Log (double-click resets height) */}
+          {!zenMode && (
+          <>
           <div
             role="separator"
             aria-orientation="horizontal"
@@ -1013,9 +1030,12 @@ export default function App() {
               </div>
             )}
           </div>
+          </>
+          )}
         </main>
 
         {/* Right quick inspector */}
+        {!zenMode && (
         <aside
           className={`${compact ? 'w-56 p-2.5 space-y-3' : 'w-60 p-3 space-y-4'} shrink-0 bg-[#141311] border-l border-[#2A2824] overflow-y-auto`}
         >
@@ -1596,6 +1616,7 @@ export default function App() {
           </div>
           </div>
         </aside>
+        )}
       </div>
 
       {cropPreviewOpen && sel && sel.thumb && (

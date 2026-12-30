@@ -34,6 +34,7 @@ import {
   computeComparisonExportLayout,
   computeJobOutputPath,
   computeOverallBatchProgress,
+  computeTargetOutputSize,
   computePixelStats,
   computeShiftedTileGrid,
   computeTileGrid,
@@ -205,6 +206,9 @@ describe('engine', () => {
     expect(needsPostProcess({ postDownscale: true, format: 'webp' })).toBe(true);
     expect(downscaleHalfSize(1024, 768)).toEqual({ width: 512, height: 384 });
     expect(downscaleHalfSize(1, 1)).toEqual({ width: 1, height: 1 });
+    expect(computeTargetOutputSize(1752, 2336, 2)).toEqual({ width: 3504, height: 4672 });
+    expect(computeTargetOutputSize(1752, 2336, 3)).toEqual({ width: 5256, height: 7008 });
+    expect(computeTargetOutputSize(1752, 2336, 4)).toEqual({ width: 7008, height: 9344 });
     expect(clampJpgQuality(0)).toBe(1);
     expect(clampJpgQuality(150)).toBe(100);
     expect(clampJpgQuality(85.6)).toBe(86);
