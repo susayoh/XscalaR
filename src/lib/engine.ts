@@ -41,6 +41,89 @@ export function clampCropRect(
   return { left, top, width, height };
 }
 
+export type ComparisonExportMode = 'slider' | 'sbs';
+
+export interface ComparisonExportLayout {
+  mode: ComparisonExportMode;
+  width: number;
+  height: number;
+  headerHeight: number;
+  gap: number;
+  splitX: number;
+  beforeRect: { x: number; y: number; w: number; h: number };
+  afterRect: { x: number; y: number; w: number; h: number };
+}
+
+/**
+ * Computes exact pixel dimensions and placements for exporting a Slider or Side-by-side
+ * comparison image while capping maximum edge size so exports stay fast and crisp.
+ */
+export function computeComparisonExportLayout(params: {
+  mode: ComparisonExportMode;
+  beforeW: number;
+  beforeH: number;
+  afterW: number;
+  afterH: number;
+  splitPct: number;
+  includeLabels?: boolean;
+  maxDimension?: number;
+}): ComparisonExportLayout {
+  const bw = Math.max(1, params.beforeW);
+  const bh = Math.max(1, params.beforeH);
+  const aw = Math.max(1, params.afterW);
+  const ah = Math.max(1, params.afterH);
+  const maxDim = Math.max(256, params.maxDimension ?? 4096);
+  const clampedSplit = Math.max(0, Math.min(100, Number.isFinite(params.splitPct) ? params.splitPct : 50));
+
+  if (params.mode === 'slider') {
+    const scale = Math.min(1, maxDim / Math.max(aw, ah));
+    const width = Math.max(1, Math.round(aw * scale));
+    const height = Math.max(1, Math.round(ah * scale));
+    const rect = { x: 0, y: 0, w: width, h: height };
+    return {
+      mode: 'slider',
+      width,
+      height,
+      headerHeight: 0,
+      gap: 0,
+      splitX: Math.round((clampedSplit / 100) * width),
+      beforeRect: rect,
+      afterRect: rect,
+    };
+  }
+
+  // Side-by-side: match heights using after image height, keep proportional aspect ratios
+  const bAspect = bw / bh;
+  const aAspect = aw / ah;
+  const baseH = ah;
+  const rawBW = baseH * bAspect;
+  const rawAW = baseH * aAspect;
+  const rawGap = Math.max(16, Math.round(baseH * 0.015));
+  const rawHeader = params.includeLabels !== false ? Math.max(48, Math.round(baseH * 0.048)) : 0;
+  const rawTotalW = rawBW + rawGap + rawAW;
+  const rawTotalH = rawHeader + baseH;
+  const scale = Math.min(1, maxDim / Math.max(rawTotalW, rawTotalH));
+
+  const outH = Math.max(1, Math.round(baseH * scale));
+  const outBW = Math.max(1, Math.round(rawBW * scale));
+  const outAW = Math.max(1, Math.round(rawAW * scale));
+  const gap = Math.max(8, Math.round(rawGap * scale));
+  const headerHeight = params.includeLabels !== false ? Math.max(40, Math.round(rawHeader * scale)) : 0;
+  const width = outBW + gap + outAW;
+  const height = headerHeight + outH;
+
+  return {
+    mode: 'sbs',
+    width,
+    height,
+    headerHeight,
+    gap,
+    splitX: outBW,
+    beforeRect: { x: 0, y: headerHeight, w: outBW, h: outH },
+    afterRect: { x: outBW + gap, y: headerHeight, w: outAW, h: outH },
+  };
+}
+
 export const DEFAULT_NAME_TEMPLATE = '{name}_x{scale}_{model}';
 export const NAME_TEMPLATE_PRESETS = [
   '{name}_x{scale}_{model}',

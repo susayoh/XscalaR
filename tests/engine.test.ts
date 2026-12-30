@@ -26,6 +26,7 @@ import {
   clampCropRect,
   clampEnsembleWeight,
   clampJpgQuality,
+  computeComparisonExportLayout,
   computeJobOutputPath,
   computePixelStats,
   computeShiftedTileGrid,
@@ -467,5 +468,37 @@ describe('engine', () => {
     expect(clampCropRect(-50, -20, 256, 1000, 800)).toEqual({ left: 0, top: 0, width: 256, height: 256 });
     expect(clampCropRect(950, 750, 256, 1000, 800)).toEqual({ left: 744, top: 544, width: 256, height: 256 });
     expect(clampCropRect(10, 10, 256, 120, 180)).toEqual({ left: 0, top: 0, width: 120, height: 180 });
+  });
+
+  it('computes slider and side-by-side comparison export layouts', () => {
+    const slider = computeComparisonExportLayout({
+      mode: 'slider',
+      beforeW: 500,
+      beforeH: 1000,
+      afterW: 2000,
+      afterH: 4000,
+      splitPct: 40,
+      includeLabels: true,
+      maxDimension: 2048,
+    });
+    expect(slider.width).toBe(1024);
+    expect(slider.height).toBe(2048);
+    expect(slider.headerHeight).toBe(0);
+    expect(slider.splitX).toBe(Math.round(0.4 * 1024));
+
+    const sbs = computeComparisonExportLayout({
+      mode: 'sbs',
+      beforeW: 400,
+      beforeH: 400,
+      afterW: 1600,
+      afterH: 1600,
+      splitPct: 50,
+      includeLabels: true,
+      maxDimension: 2048,
+    });
+    expect(sbs.width).toBeLessThanOrEqual(2048);
+    expect(sbs.headerHeight).toBeGreaterThanOrEqual(40);
+    expect(sbs.beforeRect.h).toBe(sbs.afterRect.h);
+    expect(sbs.afterRect.x).toBe(sbs.beforeRect.w + sbs.gap);
   });
 });

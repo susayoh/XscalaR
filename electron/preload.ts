@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('xscalar', {
   cancelJob: (jobId: string) => ipcRenderer.invoke('job:cancel', jobId),
   runCropPreview: (req: unknown) => ipcRenderer.invoke('preview:run-crop', req),
   cancelCropPreview: () => ipcRenderer.invoke('preview:cancel-crop'),
+  saveComparisonImage: (req: unknown) => ipcRenderer.invoke('export:save-image', req),
   openOutput: (p: string) => ipcRenderer.invoke('open-output', p),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
   pathForFile: (f: File) => webUtils.getPathForFile(f),

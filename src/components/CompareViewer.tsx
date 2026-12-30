@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { formatBytes } from '../lib/engine';
+import { computeComparisonExportLayout, formatBytes, sanitizeFilename } from '../lib/engine';
 import type { ImageStat } from '../lib/engine';
 
 interface CompareViewerProps {
@@ -8,9 +8,12 @@ interface CompareViewerProps {
   beforeStat?: ImageStat;
   afterStat?: ImageStat;
   scaleLabel: string;
+  modelLabel?: string;
+  baseName?: string;
   status?: string;
   compact?: boolean;
   onOpenCropPreview?: () => void;
+  onExportNotice?: (msg: string) => void;
   onCopyOutput?: () => void;
   onOpenOutput?: () => void;
 }
@@ -157,14 +160,23 @@ export function CompareViewer({
   beforeStat,
   afterStat,
   scaleLabel,
+  modelLabel,
+  baseName,
   status,
   compact,
   onOpenCropPreview,
+  onExportNotice,
   onCopyOutput,
   onOpenOutput,
 }: CompareViewerProps) {
   const [split, setSplit] = useState(50);
   const [sideBySide, setSideBySide] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportPopoverPos, setExportPopoverPos] = useState<{ top: number; right: number }>({ top: 96, right: 260 });
+  const [exportFormat, setExportFormat] = useState<'png' | 'jpg'>('png');
+  const [exportLabels, setExportLabels] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const exportBtnRef = useRef<HTMLButtonElement>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | 'actual' | 'custom'>('fit');
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -740,6 +752,128 @@ export function CompareViewer({
   const beforeDim = beforeStat?.width ? `${beforeStat.width}×${beforeStat.height}` : beforeNatural ? `${beforeNatural.w}×${beforeNatural.h}` : '';
   const afterDim = afterStat?.width ? `${afterStat.width}×${afterStat.height}` : afterNatural ? `${afterNatural.w}×${afterNatural.h}` : '';
 
+  const handleExportComparison = useCallback(async () => {
+    const beforeDec = beforeDecodedRef.current;
+    const afterDec = afterDecodedRef.current;
+    const b = window.xscalar;
+    if (!beforeDec || !afterDec || !b?.saveComparisonImage) {
+      onExportNotice?.('Wait for both Before and After images to finish loading.');
+      return;
+    }
+
+    setExporting(true);
+    try {
+      const mode = sideBySide ? 'sbs' : 'slider';
+      const layoutOut = computeComparisonExportLayout({
+        mode,
+        beforeW: beforeDec.width,
+        beforeH: beforeDec.height,
+        afterW: afterDec.width,
+        afterH: afterDec.height,
+        splitPct: split,
+        includeLabels: exportLabels,
+        maxDimension: 4096,
+      });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = layoutOut.width;
+      canvas.height = layoutOut.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not create canvas context for export.');
+
+      ctx.fillStyle = '#141311';
+      ctx.fillRect(0, 0, layoutOut.width, layoutOut.height);
+
+      const drawPill = (text: string, x: number, y: number, align: 'left' | 'right' | 'center', accent = false) => {
+        const fontSize = Math.max(14, Math.min(28, Math.round(layoutOut.height * 0.022)));
+        ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        const padX = Math.round(fontSize * 0.65);
+        const padY = Math.round(fontSize * 0.35);
+        const tw = ctx.measureText(text).width;
+        const bw = tw + padX * 2;
+        const bh = fontSize + padY * 2;
+        const bx = align === 'center' ? x - bw / 2 : align === 'right' ? x - bw : x;
+        const by = y;
+        ctx.fillStyle = 'rgba(20, 19, 17, 0.88)';
+        ctx.strokeStyle = accent ? 'rgba(217, 119, 87, 0.78)' : 'rgba(60, 56, 50, 0.9)';
+        ctx.lineWidth = Math.max(1.5, fontSize / 12);
+        const r = Math.min(8, bh / 3);
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, r);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = accent ? '#D97757' : '#ECEAE4';
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.fillText(text, bx + padX, by + bh / 2 + 1);
+      };
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      const beforeText = beforeDim ? `Before · ${beforeDim}` : 'Before';
+      const afterCore = modelLabel ? `After · ${scaleLabel} · ${modelLabel}` : `After · ${scaleLabel}`;
+      const afterText = afterDim ? `${afterCore} (${afterDim})` : afterCore;
+
+      if (mode === 'slider') {
+        ctx.drawImage(afterDec.source, 0, 0, layoutOut.width, layoutOut.height);
+        if (layoutOut.splitX > 0) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, layoutOut.splitX, layoutOut.height);
+          ctx.clip();
+          ctx.drawImage(beforeDec.source, 0, 0, layoutOut.width, layoutOut.height);
+          ctx.restore();
+        }
+        const lw = Math.max(3, Math.round(layoutOut.width * 0.0022));
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(layoutOut.splitX - lw, 0, lw * 2, layoutOut.height);
+        ctx.fillStyle = '#D97757';
+        ctx.fillRect(layoutOut.splitX - Math.round(lw / 2), 0, lw, layoutOut.height);
+
+        if (exportLabels) {
+          const margin = Math.max(14, Math.round(layoutOut.height * 0.02));
+          drawPill(beforeText, margin, margin, 'left', false);
+          drawPill(afterText, layoutOut.width - margin, margin, 'right', true);
+        }
+      } else {
+        ctx.drawImage(
+          beforeDec.source,
+          layoutOut.beforeRect.x,
+          layoutOut.beforeRect.y,
+          layoutOut.beforeRect.w,
+          layoutOut.beforeRect.h,
+        );
+        ctx.drawImage(
+          afterDec.source,
+          layoutOut.afterRect.x,
+          layoutOut.afterRect.y,
+          layoutOut.afterRect.w,
+          layoutOut.afterRect.h,
+        );
+        if (exportLabels && layoutOut.headerHeight > 0) {
+          const cy = Math.round(layoutOut.headerHeight * 0.14);
+          drawPill(beforeText, layoutOut.beforeRect.x + layoutOut.beforeRect.w / 2, cy, 'center', false);
+          drawPill(afterText, layoutOut.afterRect.x + layoutOut.afterRect.w / 2, cy, 'center', true);
+        }
+      }
+
+      const mime = exportFormat === 'jpg' ? 'image/jpeg' : 'image/png';
+      const dataUrl = canvas.toDataURL(mime, 0.92);
+      const cleanBase = sanitizeFilename((baseName || 'comparison').replace(/\.[^.]+$/, ''));
+      const defaultName = `${cleanBase}_compare_${mode}.${exportFormat}`;
+      const res = await b.saveComparisonImage({ defaultName, format: exportFormat, dataUrl });
+      if (res.savedPath) {
+        setExportOpen(false);
+        onExportNotice?.(`Exported comparison to ${res.savedPath.split(/[\\/]/).pop()}`);
+      }
+    } catch (err) {
+      onExportNotice?.(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  }, [afterDim, baseName, beforeDim, exportFormat, exportLabels, modelLabel, onExportNotice, scaleLabel, sideBySide, split]);
+
   const splitHandlePos =
     layout.mode === 'slider' && layout.stageRect
       ? {
@@ -842,6 +976,77 @@ export function CompareViewer({
           >
             A/B Crop
           </button>
+        )}
+        {beforeSrc && afterSrc && (
+          <div className="relative shrink-0">
+            <button
+              ref={exportBtnRef}
+              className={exportOpen ? activeBtnCls : btnCls}
+              disabled={loadingBefore || loadingAfter || exporting}
+              onClick={() => {
+                if (!exportOpen && exportBtnRef.current) {
+                  const r = exportBtnRef.current.getBoundingClientRect();
+                  setExportPopoverPos({
+                    top: Math.round(r.bottom + 6),
+                    right: Math.max(12, Math.round(window.innerWidth - r.right)),
+                  });
+                }
+                setExportOpen((o) => !o);
+              }}
+              title="Export current Slider or Side-by-side comparison as PNG or JPG"
+            >
+              Export
+            </button>
+            {exportOpen && (
+              <div
+                style={{ top: exportPopoverPos.top, right: exportPopoverPos.right }}
+                className="fixed z-40 w-56 rounded-lg bg-[#181715] border border-[#312F2B] shadow-2xl p-2.5 space-y-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-[#D97757] font-semibold">
+                    Export {sideBySide ? 'Side-by-side' : 'Slider'}
+                  </span>
+                  <button
+                    onClick={() => setExportOpen(false)}
+                    className="text-[11px] text-[#6E6A63] hover:text-[#ECEAE4] cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="flex gap-1">
+                  {(['png', 'jpg'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      onClick={() => setExportFormat(fmt)}
+                      className={`flex-1 py-1 rounded text-[10px] font-mono uppercase border cursor-pointer ${
+                        exportFormat === fmt
+                          ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757]'
+                          : 'bg-[#141311] border-[#2A2824] text-[#A6A29A]'
+                      }`}
+                    >
+                      {fmt}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={exportLabels}
+                    onChange={(e) => setExportLabels(e.target.checked)}
+                    className="accent-[#D97757] w-3 h-3"
+                  />
+                  <span className="text-[10.5px] text-[#A6A29A]">Include labels & dimensions</span>
+                </label>
+                <button
+                  disabled={exporting}
+                  onClick={() => void handleExportComparison()}
+                  className="w-full py-1.5 rounded-md bg-[#D97757] hover:bg-[#E28769] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  {exporting ? 'Rendering…' : `Save ${exportFormat.toUpperCase()}…`}
+                </button>
+              </div>
+            )}
+          </div>
         )}
         {isCompleted && onCopyOutput && (
           <button className={btnCls} onClick={onCopyOutput} title="Copy output path">

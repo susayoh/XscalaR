@@ -123,6 +123,11 @@ export interface XscalarBridge {
   cancelJob(jobId: string): Promise<boolean>;
   runCropPreview?(req: CropPreviewRequest): Promise<boolean>;
   cancelCropPreview?(): Promise<boolean>;
+  saveComparisonImage?(req: {
+    defaultName: string;
+    format: 'png' | 'jpg';
+    dataUrl: string;
+  }): Promise<{ savedPath: string | null }>;
   openOutput(p: string): Promise<boolean>;
   copy(t: string): Promise<boolean>;
   pathForFile(f: File): string;

@@ -1244,6 +1244,46 @@ app.whenReady().then(() => {
     return true;
   });
 
+  ipcMain.handle(
+    'export:save-image',
+    async (_e, req: { defaultName: string; format: 'png' | 'jpg'; dataUrl: string }) => {
+      const ext = req.format === 'jpg' ? 'jpg' : 'png';
+      const filters =
+        ext === 'jpg'
+          ? [
+              { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+              { name: 'PNG Image', extensions: ['png'] },
+            ]
+          : [
+              { name: 'PNG Image', extensions: ['png'] },
+              { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+            ];
+      const r = await dialog.showSaveDialog({
+        title: 'Export Comparison Image',
+        defaultPath: req.defaultName || `comparison.${ext}`,
+        filters,
+      });
+      if (r.canceled || !r.filePath) return { savedPath: null };
+      const targetExt = path.extname(r.filePath).toLowerCase();
+      const base64 = req.dataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+      const rawBuf = Buffer.from(base64, 'base64');
+      if (targetExt === '.jpg' || targetExt === '.jpeg') {
+        if (/^data:image\/jpeg/i.test(req.dataUrl)) {
+          fs.writeFileSync(r.filePath, rawBuf);
+        } else {
+          const img = nativeImage.createFromBuffer(rawBuf);
+          fs.writeFileSync(r.filePath, img.toJPEG(92));
+        }
+      } else if (targetExt === '.png' && /^data:image\/jpeg/i.test(req.dataUrl)) {
+        const img = nativeImage.createFromBuffer(rawBuf);
+        fs.writeFileSync(r.filePath, img.toPNG());
+      } else {
+        fs.writeFileSync(r.filePath, rawBuf);
+      }
+      return { savedPath: r.filePath };
+    },
+  );
+
   ipcMain.handle('open-output', (_e, p: string) => {
     if (p && fs.existsSync(p)) shell.showItemInFolder(p);
     else if (p) void shell.openPath(p);

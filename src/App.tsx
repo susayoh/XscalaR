@@ -786,9 +786,12 @@ export default function App() {
             beforeStat={sel?.inStat}
             afterStat={sel?.outStat}
             scaleLabel={scaleLabel}
+            modelLabel={sel ? effectiveModelLabel(resolveJobSettings(settings, sel)) : effectiveModelLabel(activeCfg)}
+            baseName={sel ? basename(sel.input) : undefined}
             status={sel?.status}
             compact={compact}
             onOpenCropPreview={sel ? () => setCropPreviewOpen(true) : undefined}
+            onExportNotice={showNotice}
             onCopyOutput={
               sel
                 ? () => {
