@@ -10,6 +10,7 @@ interface CompareViewerProps {
   scaleLabel: string;
   status?: string;
   compact?: boolean;
+  onOpenCropPreview?: () => void;
   onCopyOutput?: () => void;
   onOpenOutput?: () => void;
 }
@@ -158,6 +159,7 @@ export function CompareViewer({
   scaleLabel,
   status,
   compact,
+  onOpenCropPreview,
   onCopyOutput,
   onOpenOutput,
 }: CompareViewerProps) {
@@ -831,6 +833,16 @@ export function CompareViewer({
 
         <div className="flex-1 min-w-[8px]" />
 
+        {onOpenCropPreview && (
+          <button
+            className={btnCls}
+            disabled={!beforeSrc}
+            onClick={onOpenCropPreview}
+            title="Compare 2–4 models or face-restore settings on a fast 256×256 crop"
+          >
+            A/B Crop
+          </button>
+        )}
         {isCompleted && onCopyOutput && (
           <button className={btnCls} onClick={onCopyOutput} title="Copy output path">
             Copy

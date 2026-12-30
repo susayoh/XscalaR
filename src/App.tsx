@@ -36,6 +36,7 @@ import {
 import type { OnnxProvider } from './lib/models';
 import type { EngineDownloadProgress, OnnxDownloadProgress, OnnxModelStatus } from './vite-env';
 import { CompareViewer } from './components/CompareViewer';
+import { CropPreviewModal } from './components/CropPreviewModal';
 import { QueueSidebar } from './components/QueueSidebar';
 import type { QueueItem } from './components/QueueSidebar';
 import { SettingsModal } from './components/SettingsModal';
@@ -60,6 +61,7 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cropPreviewOpen, setCropPreviewOpen] = useState(false);
   const [engineExists, setEngineExists] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<EngineDownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
@@ -786,6 +788,7 @@ export default function App() {
             scaleLabel={scaleLabel}
             status={sel?.status}
             compact={compact}
+            onOpenCropPreview={sel ? () => setCropPreviewOpen(true) : undefined}
             onCopyOutput={
               sel
                 ? () => {
@@ -1439,6 +1442,45 @@ export default function App() {
           </div>
         </aside>
       </div>
+
+      {cropPreviewOpen && sel && sel.thumb && (
+        <CropPreviewModal
+          inputPath={sel.input}
+          imageSrc={sel.thumb}
+          imageStat={sel.inStat}
+          settings={activeCfg}
+          installedNcnnIds={installedNcnnIds}
+          queueRunning={running}
+          onApplyVariant={(variant, scope) => {
+            const patch = {
+              model: variant.model,
+              faceRestore: variant.faceRestore,
+              faceRestoreModel: variant.faceRestoreModel,
+              faceRestoreStrength: variant.faceRestoreStrength,
+              codeformerFidelity: variant.codeformerFidelity,
+            };
+            if (scope === 'item') {
+              setEditScope('item');
+              setItems((prev) =>
+                prev.map((it) => {
+                  if (it.id !== sel.id) return it;
+                  const nextOverride = { ...(it.configOverride || {}), ...pickJobConfigOverride(patch) };
+                  return {
+                    ...it,
+                    configOverride: nextOverride,
+                    output: computeJobOutputPath(it.input, settingsRef.current, { configOverride: nextOverride }),
+                  };
+                }),
+              );
+              showNotice(`Applied ${variant.model} to ${basename(sel.input)}.`);
+            } else {
+              save({ ...settingsRef.current, ...patch });
+              showNotice(`Applied ${variant.model} to global settings.`);
+            }
+          }}
+          onClose={() => setCropPreviewOpen(false)}
+        />
+      )}
 
       {settingsOpen && (
         <SettingsModal

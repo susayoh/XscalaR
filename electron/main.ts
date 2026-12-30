@@ -7,9 +7,11 @@ import { pathToFileURL } from 'url';
 import { Worker } from 'worker_threads';
 import {
   blendRgbaBuffers,
+  clampCropRect,
   clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
+  CropPreviewVariant,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
   gpuModelKey,
@@ -69,6 +71,8 @@ let currentJobId: string | null = null;
 let cancelledAll = false;
 const cancelledJobIds = new Set<string>();
 let downloadAbort: AbortController | null = null;
+let cropPreviewCancelled = false;
+let cropPreviewRunning = false;
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const historyFile = () => path.join(app.getPath('userData'), 'history.json');
@@ -585,6 +589,188 @@ async function executeWithOptionalEnsemble(
   }
 }
 
+async function ensureFaceModelFiles(
+  faceRestoreModel: string,
+  onLog: (line: string) => void,
+): Promise<{ detectorPath: string; faceModelPath: string; faceSpec: NonNullable<ReturnType<typeof resolveFaceModel>> }> {
+  const faceSpec = resolveFaceModel(faceRestoreModel) || resolveFaceModel('gfpgan-1.4')!;
+  const ensureFile = async (spec: typeof FACE_DETECTOR_SPEC) => {
+    const targetPath = getOnnxModelFilePath(spec, faceModelsDir());
+    if (!fs.existsSync(targetPath) || (spec.expectedBytes && fs.statSync(targetPath).size !== spec.expectedBytes)) {
+      onLog(`Downloading face model ${spec.displayName}…`);
+      const controller = new AbortController();
+      faceDownloadAbort = controller;
+      try {
+        await downloadOnnxModel(
+          spec,
+          faceModelsDir(),
+          (progress) => send('face-download-progress', progress),
+          controller.signal,
+        );
+      } finally {
+        faceDownloadAbort = null;
+      }
+    }
+    return targetPath;
+  };
+  const detectorPath = await ensureFile(FACE_DETECTOR_SPEC);
+  const faceModelPath = await ensureFile(faceSpec);
+  return { detectorPath, faceModelPath, faceSpec };
+}
+
+async function runCropPreviewBatch(req: {
+  inputPath: string;
+  cropX: number;
+  cropY: number;
+  cropSize: number;
+  variants: CropPreviewVariant[];
+  settings: Settings;
+}): Promise<void> {
+  if (cropPreviewRunning) {
+    throw new Error('A crop A/B preview is already running.');
+  }
+  cropPreviewRunning = true;
+  cropPreviewCancelled = false;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-crop-'));
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sharp = require('sharp');
+    const meta = await sharp(req.inputPath).rotate().metadata();
+    const imgW = meta.width || 256;
+    const imgH = meta.height || 256;
+    const rect = clampCropRect(req.cropX, req.cropY, req.cropSize || 256, imgW, imgH);
+    const cropInPath = path.join(tmpDir, 'crop-in.png');
+
+    await sharp(req.inputPath)
+      .rotate()
+      .extract(rect)
+      .png({ compressionLevel: 3 })
+      .toFile(cropInPath);
+
+    const cropDataUrl = `data:image/png;base64,${fs.readFileSync(cropInPath).toString('base64')}`;
+    send('crop-preview-progress', { stage: 'crop-ready', cropDataUrl, cropRect: rect });
+
+    const diskSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+    const baseSettings: Settings = {
+      ...DEFAULT_SETTINGS,
+      ...req.settings,
+      threads: normalizeThreads(req.settings.threads),
+      tileOverlap: clampOverlap(req.settings.tileOverlap),
+      jpgQuality: clampJpgQuality(req.settings.jpgQuality),
+      lastTileByGpuModel: diskSettings.lastTileByGpuModel || {},
+      lastOnnxTileByProviderModel: diskSettings.lastOnnxTileByProviderModel || {},
+      customOnnxModels: diskSettings.customOnnxModels || req.settings.customOnnxModels || [],
+    };
+
+    const variants = (req.variants || []).slice(0, 4);
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (cropPreviewCancelled) {
+        send('crop-preview-progress', { stage: 'variant', variantId: v.id, status: 'cancelled' });
+        continue;
+      }
+
+      send('crop-preview-progress', { stage: 'variant', variantId: v.id, status: 'running' });
+      const startedAt = Date.now();
+      const outPath = path.join(tmpDir, `variant-${i}.png`);
+      const variantSettings: Settings = {
+        ...baseSettings,
+        model: v.model,
+        format: 'png',
+        overlappedTiling: false,
+        qualityMode: false,
+        shiftedPass: false,
+        ensembleEnabled: false,
+        tileSize: Math.min(256, baseSettings.tileSize > 0 ? baseSettings.tileSize : 256),
+        onnxTileSize: Math.max(256, baseSettings.onnxTileSize || 256),
+        faceRestore: v.faceRestore,
+        faceRestoreModel: v.faceRestoreModel,
+        faceRestoreStrength: v.faceRestoreStrength,
+        codeformerFidelity: v.codeformerFidelity,
+      };
+      const fakeJob: Job = {
+        id: `crop-${v.id}`,
+        input: cropInPath,
+        output: outPath,
+        status: 'running',
+      };
+
+      try {
+        const res = await executeModelTarget(
+          fakeJob,
+          { modelId: v.model },
+          variantSettings,
+          undefined,
+          {
+            onLog: (line) => send('log', `[A/B ${i + 1}] ${line}`),
+            onProgress: () => {},
+            isCancelled: () => cropPreviewCancelled,
+          },
+        );
+
+        if (v.faceRestore && !cropPreviewCancelled) {
+          const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
+            v.faceRestoreModel,
+            (line) => send('log', `[A/B ${i + 1}] ${line}`),
+          );
+          await runFaceRestoreInWorker(
+            {
+              outputPath: outPath,
+              detectorPath,
+              modelPath: faceModelPath,
+              modelSpec: faceSpec,
+              strength: v.faceRestoreStrength,
+              codeformerFidelity: v.codeformerFidelity,
+              preferredProvider: variantSettings.onnxProvider,
+              format: 'png',
+              jpgQuality: 92,
+            },
+            {
+              onWorker: (w) => {
+                currentWorker = w;
+              },
+              onLog: (line) => send('log', `[A/B ${i + 1}] ${line}`),
+              isCancelled: () => cropPreviewCancelled,
+            },
+          );
+        }
+
+        if (cropPreviewCancelled) {
+          send('crop-preview-progress', { stage: 'variant', variantId: v.id, status: 'cancelled' });
+          continue;
+        }
+
+        const outMeta = await sharp(outPath).metadata();
+        const dataUrl = `data:image/png;base64,${fs.readFileSync(outPath).toString('base64')}`;
+        send('crop-preview-progress', {
+          stage: 'variant',
+          variantId: v.id,
+          status: 'done',
+          dataUrl,
+          elapsedMs: Date.now() - startedAt,
+          provider: res.provider,
+          engine: res.engine,
+          width: outMeta.width || 0,
+          height: outMeta.height || 0,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        send('crop-preview-progress', {
+          stage: 'variant',
+          variantId: v.id,
+          status: cropPreviewCancelled ? 'cancelled' : 'error',
+          error: cropPreviewCancelled ? undefined : msg,
+        });
+      }
+    }
+  } finally {
+    cropPreviewRunning = false;
+    send('crop-preview-progress', { stage: 'done' });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
   cancelledAll = false;
   cancelledJobIds.clear();
@@ -645,29 +831,10 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       });
 
       if (jobSettings.faceRestore && !isCancelled()) {
-        const faceSpec = resolveFaceModel(jobSettings.faceRestoreModel) || resolveFaceModel('gfpgan-1.4')!;
-        const ensureFaceFile = async (spec: typeof FACE_DETECTOR_SPEC) => {
-          const targetPath = getOnnxModelFilePath(spec, faceModelsDir());
-          if (!fs.existsSync(targetPath) || (spec.expectedBytes && fs.statSync(targetPath).size !== spec.expectedBytes)) {
-            send('log', `Downloading face model ${spec.displayName}…`);
-            const controller = new AbortController();
-            faceDownloadAbort = controller;
-            try {
-              await downloadOnnxModel(
-                spec,
-                faceModelsDir(),
-                (progress) => send('face-download-progress', progress),
-                controller.signal,
-              );
-            } finally {
-              faceDownloadAbort = null;
-            }
-          }
-          return targetPath;
-        };
-
-        const detectorPath = await ensureFaceFile(FACE_DETECTOR_SPEC);
-        const faceModelPath = await ensureFaceFile(faceSpec);
+        const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
+          jobSettings.faceRestoreModel,
+          (line) => send('log', line),
+        );
         send('job-status', {
           id: job.id,
           status: 'running',
@@ -1058,6 +1225,22 @@ app.whenReady().then(() => {
     } else {
       send('job-status', { id: jobId, status: 'cancelled', progress: undefined, etaSeconds: undefined });
     }
+    return true;
+  });
+
+  ipcMain.handle('preview:run-crop', (_e, req) => {
+    if (currentJobId) {
+      throw new Error('Wait for the active queue job to finish before running A/B crop preview.');
+    }
+    void runCropPreviewBatch(req);
+    return true;
+  });
+  ipcMain.handle('preview:cancel-crop', () => {
+    cropPreviewCancelled = true;
+    onnxDownloadAbort?.abort();
+    faceDownloadAbort?.abort();
+    current?.kill();
+    if (currentWorker) void currentWorker.terminate();
     return true;
   });
 

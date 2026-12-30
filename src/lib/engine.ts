@@ -12,6 +12,35 @@ export interface ModelRunTarget {
   weight?: number;
 }
 
+export interface CropPreviewVariant {
+  id: string;
+  label?: string;
+  model: Model;
+  faceRestore: boolean;
+  faceRestoreModel: FaceRestoreModelId;
+  faceRestoreStrength: number;
+  codeformerFidelity: number;
+}
+
+export function clampCropRect(
+  x: number,
+  y: number,
+  size: number,
+  imgWidth: number,
+  imgHeight: number,
+): { left: number; top: number; width: number; height: number } {
+  const safeW = Math.max(1, Math.round(imgWidth));
+  const safeH = Math.max(1, Math.round(imgHeight));
+  const safeSize = Math.max(16, Math.round(size));
+  const width = Math.min(safeW, safeSize);
+  const height = Math.min(safeH, safeSize);
+  const maxLeft = Math.max(0, safeW - width);
+  const maxTop = Math.max(0, safeH - height);
+  const left = Math.max(0, Math.min(maxLeft, Number.isFinite(x) ? Math.round(x) : Math.floor(maxLeft / 2)));
+  const top = Math.max(0, Math.min(maxTop, Number.isFinite(y) ? Math.round(y) : Math.floor(maxTop / 2)));
+  return { left, top, width, height };
+}
+
 export const DEFAULT_NAME_TEMPLATE = '{name}_x{scale}_{model}';
 export const NAME_TEMPLATE_PRESETS = [
   '{name}_x{scale}_{model}',

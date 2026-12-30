@@ -43,6 +43,8 @@ contextBridge.exposeInMainWorld('xscalar', {
   resumeJob: (job: unknown, settings: unknown) => ipcRenderer.invoke('job:resume', job, settings),
   cancelQueue: () => ipcRenderer.invoke('queue:cancel'),
   cancelJob: (jobId: string) => ipcRenderer.invoke('job:cancel', jobId),
+  runCropPreview: (req: unknown) => ipcRenderer.invoke('preview:run-crop', req),
+  cancelCropPreview: () => ipcRenderer.invoke('preview:cancel-crop'),
   openOutput: (p: string) => ipcRenderer.invoke('open-output', p),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
   pathForFile: (f: File) => webUtils.getPathForFile(f),
@@ -53,4 +55,5 @@ contextBridge.exposeInMainWorld('xscalar', {
   onEngineDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('engine-download-progress', cb),
   onOnnxDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('onnx-download-progress', cb),
   onFaceDownloadProgress: (cb: (p: unknown) => void) => subscribe<unknown>('face-download-progress', cb),
+  onCropPreviewProgress: (cb: (p: unknown) => void) => subscribe<unknown>('crop-preview-progress', cb),
 });

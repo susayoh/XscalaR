@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import type { HistoryEntry, ImageStat, Job, JobStatus, Settings } from './lib/engine';
+import type { CropPreviewVariant, HistoryEntry, ImageStat, Job, JobStatus, Settings } from './lib/engine';
 import type { EngineKind, ModelSpec } from './lib/models';
 
 export interface OnnxDownloadProgress {
@@ -57,6 +57,30 @@ export interface JobStatusEvent {
   provider?: string;
 }
 
+export interface CropPreviewRequest {
+  inputPath: string;
+  cropX: number;
+  cropY: number;
+  cropSize: number;
+  variants: CropPreviewVariant[];
+  settings: Settings;
+}
+
+export interface CropPreviewProgressEvent {
+  stage: 'crop-ready' | 'variant' | 'done';
+  cropDataUrl?: string;
+  cropRect?: { left: number; top: number; width: number; height: number };
+  variantId?: string;
+  status?: 'running' | 'done' | 'error' | 'cancelled';
+  dataUrl?: string;
+  elapsedMs?: number;
+  provider?: string;
+  engine?: EngineKind;
+  width?: number;
+  height?: number;
+  error?: string;
+}
+
 export interface XscalarBridge {
   getSettings(): Promise<Settings>;
   setSettings(s: Settings): Promise<Settings>;
@@ -97,6 +121,8 @@ export interface XscalarBridge {
   resumeJob?(job: Job, settings: Settings): Promise<boolean>;
   cancelQueue(): Promise<boolean>;
   cancelJob(jobId: string): Promise<boolean>;
+  runCropPreview?(req: CropPreviewRequest): Promise<boolean>;
+  cancelCropPreview?(): Promise<boolean>;
   openOutput(p: string): Promise<boolean>;
   copy(t: string): Promise<boolean>;
   pathForFile(f: File): string;
@@ -107,6 +133,7 @@ export interface XscalarBridge {
   onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
   onOnnxDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
   onFaceDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
+  onCropPreviewProgress?(cb: (p: CropPreviewProgressEvent) => void): () => void;
 }
 
 declare global {

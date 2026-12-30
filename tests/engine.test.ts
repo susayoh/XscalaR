@@ -23,6 +23,7 @@ import {
   auditTileSharpness,
   blendRgbaBuffers,
   buildArgs,
+  clampCropRect,
   clampEnsembleWeight,
   clampJpgQuality,
   computeJobOutputPath,
@@ -459,5 +460,12 @@ describe('engine', () => {
     expect([...blendRgbaBuffers(bufA, bufB, 0.75)]).toEqual([125, 175, 25, 255]);
     expect([...blendRgbaBuffers(bufA, bufB, 1)]).toEqual([100, 200, 0, 255]);
     expect([...blendRgbaBuffers(bufA, bufB, 0)]).toEqual([200, 100, 100, 255]);
+  });
+
+  it('clamps 256x256 crop preview rectangles cleanly inside image bounds', () => {
+    expect(clampCropRect(100, 100, 256, 1000, 800)).toEqual({ left: 100, top: 100, width: 256, height: 256 });
+    expect(clampCropRect(-50, -20, 256, 1000, 800)).toEqual({ left: 0, top: 0, width: 256, height: 256 });
+    expect(clampCropRect(950, 750, 256, 1000, 800)).toEqual({ left: 744, top: 544, width: 256, height: 256 });
+    expect(clampCropRect(10, 10, 256, 120, 180)).toEqual({ left: 0, top: 0, width: 120, height: 180 });
   });
 });
