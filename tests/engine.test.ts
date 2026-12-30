@@ -56,6 +56,7 @@ import {
   reorderItems,
   resolveCropSizeForTile,
   resolveEffectiveTileSize,
+  RollingEtaEstimator,
   validateOutputStats,
 } from '../src/lib/engine';
 
@@ -127,6 +128,28 @@ describe('engine', () => {
     expect(formatDuration(135)).toBe('2m 15s');
     expect(formatDuration(3720)).toBe('1h 02m');
     expect(formatDuration(null)).toBe('—');
+  });
+
+  it('computes smooth rolling ETA ignoring cold-start warmup spikes', () => {
+    const eta = new RollingEtaEstimator({ windowMs: 10_000, minWarmupMs: 1_000, minProgressDelta: 5, emaAlpha: 0.5 });
+    // Cold start takes 30s to complete first tile (10%) — baseline only, no ETA yet
+    expect(eta.update(0, 0)).toBeNull();
+    expect(eta.update(10, 30_000)).toBeNull();
+    // Steady-state tiles take 2s per 10% (rate = 5%/s). Naive elapsed/progress would say 160s!
+    const e1 = eta.update(20, 32_000);
+    expect(e1).toBe(16); // 80% remaining / 5%/s = 16s
+    const e2 = eta.update(30, 34_000);
+    expect(e2).toBe(15); // EMA of 16 and 14
+    // Window trims old samples when rate changes (slows down to 2%/s -> 5s per 10%)
+    eta.update(40, 39_000);
+    eta.update(50, 44_000);
+    const eSlow = eta.update(60, 49_000);
+    // Remaining 40% at ~2%/s is ~20s (much higher than previous fast rate)
+    expect(eSlow).toBeGreaterThan(16);
+    expect(eSlow).toBeLessThanOrEqual(22);
+    // Regression resets window cleanly
+    expect(eta.update(15, 50_000)).toBeNull();
+    expect(eta.update(100, 60_000)).toBeNull();
   });
 
   it('reorders queue, removes completed, and normalizes restored jobs', () => {

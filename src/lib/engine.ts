@@ -735,6 +735,117 @@ export function estimateEtaSeconds(progress: number | undefined, elapsedMs: numb
   return Math.max(0, Math.round(remainingMs / 1000));
 }
 
+export interface EtaSample {
+  timeMs: number;
+  progress: number;
+}
+
+export interface RollingEtaOptions {
+  windowMs?: number;
+  minWarmupMs?: number;
+  minProgressDelta?: number;
+  emaAlpha?: number;
+  maxSamples?: number;
+}
+
+/**
+ * Estimates remaining time from a rolling post-cold-start progress rate window,
+ * ignoring initial shader/model-load warmup spikes so ETA stays accurate and smooth.
+ */
+export class RollingEtaEstimator {
+  private samples: EtaSample[] = [];
+  private smoothedEta: number | null = null;
+  private readonly windowMs: number;
+  private readonly minWarmupMs: number;
+  private readonly minProgressDelta: number;
+  private readonly emaAlpha: number;
+  private readonly maxSamples: number;
+
+  constructor(opts: RollingEtaOptions = {}) {
+    this.windowMs = opts.windowMs ?? 25_000;
+    this.minWarmupMs = opts.minWarmupMs ?? 1_500;
+    this.minProgressDelta = opts.minProgressDelta ?? 2;
+    this.emaAlpha = opts.emaAlpha ?? 0.35;
+    this.maxSamples = opts.maxSamples ?? 32;
+  }
+
+  reset(): void {
+    this.samples = [];
+    this.smoothedEta = null;
+  }
+
+  update(progress: number | undefined, timeMs: number): number | null {
+    if (progress == null || !Number.isFinite(progress) || !Number.isFinite(timeMs)) {
+      return this.smoothedEta != null ? Math.max(0, Math.round(this.smoothedEta)) : null;
+    }
+    if (progress <= 0) {
+      return null;
+    }
+    if (progress >= 100) {
+      this.smoothedEta = null;
+      return null;
+    }
+
+    const last = this.samples[this.samples.length - 1];
+    if (last) {
+      // Progress regressed (e.g., retry or restart) — start a fresh rate window
+      if (progress + 0.5 < last.progress) {
+        this.samples = [{ timeMs, progress }];
+        this.smoothedEta = null;
+        return null;
+      }
+      // Coalesce duplicate progress values without advancing noise, or timestamps out of order
+      if (timeMs < last.timeMs) {
+        return this.smoothedEta != null ? Math.max(0, Math.round(this.smoothedEta)) : null;
+      }
+      if (progress <= last.progress) {
+        return this.smoothedEta != null ? Math.max(0, Math.round(this.smoothedEta)) : null;
+      }
+    }
+
+    // First positive progress tick establishes the post-cold-start baseline
+    this.samples.push({ timeMs, progress });
+
+    const cutoff = timeMs - this.windowMs;
+    while (this.samples.length > 2 && this.samples[1].timeMs < cutoff) {
+      this.samples.shift();
+    }
+    while (this.samples.length > this.maxSamples) {
+      this.samples.shift();
+    }
+
+    if (this.samples.length < 2) {
+      return null;
+    }
+
+    const oldest = this.samples[0];
+    const newest = this.samples[this.samples.length - 1];
+    const dtMs = newest.timeMs - oldest.timeMs;
+    const dp = newest.progress - oldest.progress;
+
+    if (dtMs < this.minWarmupMs || dp < this.minProgressDelta) {
+      return this.smoothedEta != null ? Math.max(0, Math.round(this.smoothedEta)) : null;
+    }
+
+    const ratePctPerMs = dp / dtMs;
+    if (!Number.isFinite(ratePctPerMs) || ratePctPerMs <= 0) {
+      return null;
+    }
+
+    const rawEtaSec = (100 - newest.progress) / ratePctPerMs / 1000;
+    if (!Number.isFinite(rawEtaSec) || rawEtaSec < 0) {
+      return null;
+    }
+
+    this.smoothedEta =
+      this.smoothedEta == null
+        ? rawEtaSec
+        : this.emaAlpha * rawEtaSec + (1 - this.emaAlpha) * this.smoothedEta;
+
+    return Math.max(0, Math.round(this.smoothedEta));
+  }
+}
+
 export function formatDuration(seconds?: number | null): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—';
   const total = Math.round(seconds);

@@ -10,7 +10,6 @@ import {
   clampOverlap,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
-  estimateEtaSeconds,
   gpuModelKey,
   HistoryEntry,
   isImagePath,
@@ -21,6 +20,7 @@ import {
   normalizeThreads,
   resolveEffectiveTileSize,
   resolveJobSettings,
+  RollingEtaEstimator,
   Settings,
 } from '../src/lib/engine';
 import {
@@ -502,6 +502,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
     currentJobId = job.id;
     const startedAt = Date.now();
+    const etaEstimator = new RollingEtaEstimator();
     const target: ModelRunTarget = { modelId: jobSettings.model };
     const jobEngine = engineForModel(target.modelId, jobSettings.customOnnxModels);
 
@@ -522,8 +523,9 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         onLog: (line) => send('log', line),
         onProgress: (pct) => {
           const elapsedMs = Date.now() - startedAt;
-          const etaSeconds = estimateEtaSeconds(pct, elapsedMs) ?? undefined;
-          send('job-status', { id: job.id, status: 'running', progress: jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct, etaSeconds, elapsedMs, engine: jobEngine });
+          const displayPct = jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct;
+          const etaSeconds = etaEstimator.update(displayPct, elapsedMs) ?? undefined;
+          send('job-status', { id: job.id, status: 'running', progress: displayPct, etaSeconds, elapsedMs, engine: jobEngine });
         },
         isCancelled,
       });
