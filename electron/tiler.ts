@@ -372,7 +372,9 @@ export async function runEngineWithRetry(
     cb.onLog(`${retries > 0 ? `RETRY #${retries} ` : ''}$ ${settings.exePath} ${args.join(' ')}`);
 
     try {
-      const { gpuName } = await runEngineOnce(settings.exePath, args, cb);
+      // Never reset overall progress back to 0% during tile-halving retries
+      const safeCb: RunEngineCallbacks = retries === 0 ? cb : { ...cb, onProgress: () => {} };
+      const { gpuName } = await runEngineOnce(settings.exePath, args, safeCb);
       if (gpuName) lastGpu = gpuName;
       validateImageFile(outputPath, inputStats, expectedSize);
       return { usedTileSize: tileSize, retries, gpuName: lastGpu };
@@ -801,6 +803,8 @@ export async function upscaleWithOverlappedTiles(
               { scale: engineScale, format: 'png', tileSize: retryStartTile, threads: effectiveThreads, tta: effectiveTta },
               {
                 ...cb,
+                // Never forward raw 0-100% single-tile progress into overall job progress!
+                onProgress: () => {},
                 onLog: (line) => {
                   if (!/^\[0\s/.test(line)) log(line);
                 },
@@ -855,7 +859,8 @@ export async function upscaleWithOverlappedTiles(
 
     if (flags.length > 0) {
       log(`Sharpness/overlap audit flagged ${flags.length} tile(s): ${flags.map((f) => `#${f.index + 1} (${f.reasons.join(', ')})`).join('; ')}`);
-      for (const flag of flags) {
+      for (let fIdx = 0; fIdx < flags.length; fIdx++) {
+        const flag = flags[fIdx];
         if (cb.waitIfPaused) await cb.waitIfPaused();
         if (cb.isCancelled()) throw new Error('cancelled');
         flaggedTiles.push(flag.index);
@@ -879,7 +884,12 @@ export async function upscaleWithOverlappedTiles(
             rerunOut,
             runSettings,
             { scale: engineScale, format: 'png', tileSize: Math.min(256, Math.max(pw, ph)), threads: effectiveThreads, tta: true },
-            { ...cb, onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); } },
+            {
+              ...cb,
+              // Keep overall bar smooth during audit reruns instead of resetting to 0% per tile!
+              onProgress: () => {},
+              onLog: (line) => { if (!/^\[0\s/.test(line)) log(line); },
+            },
             rerunInStats,
             { width: pw * engineScale, height: ph * engineScale },
           );
@@ -904,6 +914,7 @@ export async function upscaleWithOverlappedTiles(
           fs.rmSync(rerunIn, { force: true });
           fs.rmSync(rerunOut, { force: true });
         }
+        cb.onProgress(Math.min(95, 92 + ((fIdx + 1) / Math.max(1, flags.length)) * 3));
       }
 
       if (rerunTiles.length > 0) {
@@ -933,7 +944,7 @@ export async function upscaleWithOverlappedTiles(
       log(`Stitch complete (${outW}×${outH}); downscaling 4x → 2x…`);
       const half = downscaleHalfBgra(stitchedBgra, outW, outH);
       await writeBgraBufferAsPng(outputPngPath, half.width, half.height, half.buffer);
-      cb.onProgress(100);
+      cb.onProgress(96);
       succeeded = true;
       return {
         usedTiling: true,
@@ -955,7 +966,7 @@ export async function upscaleWithOverlappedTiles(
 
     log(`Stitch complete (${outW}×${outH}); writing PNG…`);
     await writeBgraBufferAsPng(outputPngPath, outW, outH, stitchedBgra);
-    cb.onProgress(100);
+    cb.onProgress(96);
     succeeded = true;
     return {
       usedTiling: true,

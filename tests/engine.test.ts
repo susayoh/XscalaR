@@ -31,6 +31,7 @@ import {
   clampCropRect,
   clampEnsembleWeight,
   clampJpgQuality,
+  clampMonotonicProgress,
   computeComparisonExportLayout,
   computeJobOutputPath,
   computeOverallBatchProgress,
@@ -147,6 +148,10 @@ describe('engine', () => {
     expect(computeOverallBatchProgress(1, 4, 50)).toBeCloseTo(37.5, 4);
     expect(computeOverallBatchProgress(4, 4, 100)).toBe(100);
     expect(computeOverallBatchProgress(0, 0, 50)).toBe(0);
+    expect(clampMonotonicProgress(75, 0)).toBe(75);
+    expect(clampMonotonicProgress(75, 42)).toBe(75);
+    expect(clampMonotonicProgress(75, 88)).toBe(88);
+    expect(clampMonotonicProgress(95, 100, 99)).toBe(99);
   });
 
   it('computes smooth rolling ETA ignoring cold-start warmup spikes', () => {

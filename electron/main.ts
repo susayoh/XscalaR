@@ -10,6 +10,7 @@ import {
   clampCropRect,
   clampEnsembleWeight,
   clampJpgQuality,
+  clampMonotonicProgress,
   clampOverlap,
   computeOverallBatchProgress,
   computeTargetOutputSize,
@@ -1223,15 +1224,27 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     });
 
     const isCancelled = () => cancelledAll || cancelledJobIds.has(job.id);
+    let currentPhaseLabel = providerLabel;
+    let lastReportedPct = 0;
 
     try {
       fs.mkdirSync(path.dirname(job.output), { recursive: true });
       watchService.markKnownOutput(job.output);
       const res = await executeWithOptionalEnsemble(job, jobSettings, resumeDir, {
-        onLog: (line) => send('log', line),
+        onLog: (line) => {
+          send('log', line);
+          // Show exact phase name in Mini-HUD / tray tooltip so user always knows what step is running
+          if (/^AUTO \[.*?\]:/.test(line)) currentPhaseLabel = line.replace(/^AUTO /, 'Auto ');
+          else if (/^\[Ensemble 1\/2\]/.test(line)) currentPhaseLabel = 'Pass 1/2';
+          else if (/^\[Ensemble 2\/2\]/.test(line)) currentPhaseLabel = 'Pass 2/2';
+          else if (/^AUTO blending|^Blending /.test(line)) currentPhaseLabel = 'Blending & judging…';
+          else if (/^Re-running flagged tile/.test(line)) currentPhaseLabel = 'Refining flagged tile…';
+        },
         onProgress: (pct) => {
           const elapsedMs = activeElapsedMs();
-          const displayPct = jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct;
+          const scaled = jobSettings.faceRestore || jobSettings.autoMode ? pct * 0.92 : pct;
+          const displayPct = clampMonotonicProgress(lastReportedPct, scaled, 99);
+          lastReportedPct = displayPct;
           const etaSeconds = queuePaused ? undefined : (etaEstimator.update(displayPct, elapsedMs) ?? undefined);
           send('job-status', { id: job.id, status: 'running', progress: displayPct, etaSeconds, elapsedMs, engine: jobEngine });
           updateBackgroundProgress({
@@ -1243,7 +1256,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
             jobPercent: displayPct,
             overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, displayPct),
             etaSeconds,
-            provider: providerLabel,
+            provider: currentPhaseLabel,
           });
         },
         isCancelled,
@@ -1271,20 +1284,23 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
           (line) => send('log', line),
           isCancelled,
         );
+        const facePct = clampMonotonicProgress(lastReportedPct, 94, 99);
+        lastReportedPct = facePct;
         send('job-status', {
           id: job.id,
           status: 'running',
-          progress: 94,
+          progress: facePct,
           elapsedMs: activeElapsedMs(),
           engine: jobEngine,
         });
         updateBackgroundProgress({
           running: true,
+          paused: queuePaused,
           fileName,
           jobIndex,
           totalJobs,
-          jobPercent: 94,
-          overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, 94),
+          jobPercent: facePct,
+          overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, facePct),
           provider: `Face restore (${faceSpec.displayName})`,
         });
         await runFaceRestoreInWorker(

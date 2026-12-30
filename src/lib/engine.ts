@@ -994,6 +994,17 @@ export function computeOverallBatchProgress(
   return Math.max(0, Math.min(100, ((safeDone + safePct / 100) / totalJobs) * 100));
 }
 
+/**
+ * Ensures reported job progress never jumps backward across retries,
+ * audit reruns, multi-pass ensembles, or face restoration stages.
+ */
+export function clampMonotonicProgress(previous: number, next: number, max = 99): number {
+  if (!Number.isFinite(next)) return previous;
+  const safePrev = Number.isFinite(previous) ? Math.max(0, Math.min(100, previous)) : 0;
+  const safeNext = Math.max(0, Math.min(max, next));
+  return Math.max(safePrev, safeNext);
+}
+
 export interface EtaSample {
   timeMs: number;
   progress: number;
