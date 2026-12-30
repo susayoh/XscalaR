@@ -140,6 +140,8 @@ export interface XscalarBridge {
   pasteImage(): Promise<string | null>;
   runQueue(jobs: Job[], settings: Settings): Promise<boolean>;
   resumeJob?(job: Job, settings: Settings): Promise<boolean>;
+  pauseQueue?(): Promise<boolean>;
+  resumeQueue?(): Promise<boolean>;
   cancelQueue(): Promise<boolean>;
   cancelJob(jobId: string): Promise<boolean>;
   runCropPreview?(req: CropPreviewRequest): Promise<boolean>;
@@ -169,6 +171,7 @@ export interface XscalarBridge {
   onJobStatus(cb: (s: JobStatusEvent) => void): () => void;
   onSettingsUpdated?(cb: (s: Settings) => void): () => void;
   onQueueDone(cb: () => void): () => void;
+  onQueuePaused?(cb: (p: { paused: boolean }) => void): () => void;
   onEngineDownloadProgress(cb: (p: EngineDownloadProgress) => void): () => void;
   onOnnxDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;
   onFaceDownloadProgress?(cb: (p: OnnxDownloadProgress) => void): () => void;

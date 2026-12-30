@@ -3,6 +3,7 @@ import * as path from 'path';
 
 export interface HudProgressState {
   running: boolean;
+  paused?: boolean;
   fileName: string;
   jobIndex: number;
   totalJobs: number;
@@ -12,7 +13,7 @@ export interface HudProgressState {
   provider?: string;
 }
 
-const HUD_WIDTH = 316;
+const HUD_WIDTH = 348;
 const HUD_HEIGHT = 86;
 
 const HUD_HTML = `<!DOCTYPE html>
@@ -61,6 +62,7 @@ const HUD_HTML = `<!DOCTYPE html>
     background: #D97757;
     flex-shrink: 0;
   }
+  .dot.paused { background: #E5A93C; }
   .count {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
@@ -86,6 +88,7 @@ const HUD_HTML = `<!DOCTYPE html>
     line-height: 1.2;
   }
   button:hover { background: #2C2A26; border-color: #D97757; }
+  button.paused { border-color: #E5A93C; color: #E5A93C; }
   button.cancel:hover { border-color: #f43f5e; color: #fda4af; }
   button.close {
     padding: 1px 5px;
@@ -132,6 +135,7 @@ const HUD_HTML = `<!DOCTYPE html>
     background: linear-gradient(90deg, #C45B3A, #D97757, #E5A93C);
     border-radius: 999px;
   }
+  .bar-fill.paused { background: #E5A93C; }
   .sub {
     display: flex;
     align-items: center;
@@ -145,11 +149,12 @@ const HUD_HTML = `<!DOCTYPE html>
 <body>
   <div class="card">
     <div class="top">
-      <span class="dot"></span>
+      <span class="dot" id="dot"></span>
       <span class="brand">Xscala<span>R</span></span>
       <span class="count" id="count">1/1</span>
       <span class="spacer"></span>
       <div class="actions">
+        <button id="pauseBtn" title="Pause or resume mid-generation">Pause</button>
         <button id="restoreBtn" title="Show XscalaR window">Open</button>
         <button id="cancelBtn" class="cancel" title="Cancel active queue">Cancel</button>
         <button id="closeBtn" class="close" title="Hide floating HUD">×</button>
@@ -176,27 +181,35 @@ const HUD_HTML = `<!DOCTYPE html>
     const s = t % 60;
     return 'ETA ' + m + 'm ' + String(s).padStart(2, '0') + 's';
   }
+  const elDot = document.getElementById('dot');
   const elCount = document.getElementById('count');
   const elFile = document.getElementById('file');
   const elPct = document.getElementById('pct');
   const elBar = document.getElementById('bar');
   const elEta = document.getElementById('eta');
   const elProvider = document.getElementById('provider');
+  const elPauseBtn = document.getElementById('pauseBtn');
 
+  elPauseBtn.addEventListener('click', () => window.xscalarHud.togglePause());
   document.getElementById('restoreBtn').addEventListener('click', () => window.xscalarHud.restore());
   document.getElementById('cancelBtn').addEventListener('click', () => window.xscalarHud.cancel());
   document.getElementById('closeBtn').addEventListener('click', () => window.xscalarHud.dismiss());
 
   window.xscalarHud.onUpdate((s) => {
     if (!s) return;
+    const paused = Boolean(s.paused);
+    elDot.className = paused ? 'dot paused' : 'dot';
+    elBar.className = paused ? 'bar-fill paused' : 'bar-fill';
+    elPauseBtn.className = paused ? 'paused' : '';
+    elPauseBtn.textContent = paused ? 'Resume' : 'Pause';
     elCount.textContent = s.jobIndex + '/' + s.totalJobs;
     elFile.textContent = s.fileName || 'Upscaling…';
     const overall = Math.max(0, Math.min(100, Math.round(s.overallPercent || 0)));
     const job = Math.max(0, Math.min(100, Math.round(s.jobPercent || 0)));
     elPct.textContent = s.totalJobs > 1 ? job + '% (' + overall + '%)' : job + '%';
     elBar.style.width = Math.max(2, s.totalJobs > 1 ? overall : job) + '%';
-    elEta.textContent = fmtEta(s.etaSeconds);
-    elProvider.textContent = s.provider || 'Upscaling…';
+    elEta.textContent = paused ? 'Paused' : fmtEta(s.etaSeconds);
+    elProvider.textContent = paused ? 'Paused mid-generation' : (s.provider || 'Upscaling…');
   });
 </script>
 </body>
@@ -269,11 +282,13 @@ export class MiniProgressHud {
       this.win = null;
     });
 
-    this.win.webContents.on('did-finish-load', () => {
+    const pushLastState = () => {
       if (this.lastState && this.win && !this.win.isDestroyed()) {
         this.win.webContents.send('hud:update', this.lastState);
       }
-    });
+    };
+    this.win.webContents.on('dom-ready', pushLastState);
+    this.win.webContents.on('did-finish-load', pushLastState);
 
     void this.win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(HUD_HTML)}`);
     return this.win;

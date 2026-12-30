@@ -19,6 +19,7 @@ export interface OnnxRunCallbacks {
   onWorker: (worker: Worker | null) => void;
   onLog: (line: string) => void;
   onProgress: (pct: number) => void;
+  onPaused?: (paused: boolean) => void;
   isCancelled: () => boolean;
 }
 
@@ -37,6 +38,7 @@ export function runOnnxInWorker(
       if (settled) return;
       settled = true;
       cb.onWorker(null);
+      worker.unref();
       fn();
     };
 
@@ -45,6 +47,8 @@ export function runOnnxInWorker(
         cb.onLog(String(msg.line || ''));
       } else if (msg.type === 'progress') {
         cb.onProgress(Number(msg.pct || 0));
+      } else if (msg.type === 'paused') {
+        cb.onPaused?.(Boolean(msg.paused));
       } else if (msg.type === 'done') {
         finish(() =>
           resolve({

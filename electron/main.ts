@@ -75,14 +75,88 @@ let tray: Tray | null = null;
 const miniHud = new MiniProgressHud();
 let lastHudState: HudProgressState | null = null;
 let hudEnabledCache = DEFAULT_SETTINGS.floatingProgressHud;
+let taskbarProgressCache = DEFAULT_SETTINGS.taskbarProgress;
+let systemTrayCache = DEFAULT_SETTINGS.systemTray;
 let current: ChildProcess | null = null;
 let currentJobId: string | null = null;
 let queueRunning = false;
+let queuePaused = false;
+let queueResumeResolvers: Array<() => void> = [];
+let activePauseStartedAt: number | null = null;
+let activeTotalPausedMs = 0;
 let cancelledAll = false;
 const cancelledJobIds = new Set<string>();
 let downloadAbort: AbortController | null = null;
 let cropPreviewCancelled = false;
 let cropPreviewRunning = false;
+
+function waitIfQueuePaused(): Promise<void> {
+  if (!queuePaused || cancelledAll) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    if (!queuePaused || cancelledAll) resolve();
+    else queueResumeResolvers.push(resolve);
+  });
+}
+
+function wakeQueueWaiters(): void {
+  const list = queueResumeResolvers;
+  queueResumeResolvers = [];
+  for (const r of list) r();
+}
+
+function pauseQueueRun(): boolean {
+  if (!queueRunning || queuePaused) return false;
+  queuePaused = true;
+  if (activePauseStartedAt == null) activePauseStartedAt = Date.now();
+  try {
+    currentWorker?.postMessage({ type: 'pause' });
+  } catch {
+    // ignore if worker already exited
+  }
+  send('queue-paused', { paused: true });
+  send('log', 'Queue paused — will hold after current step/tile finishes.');
+  if (lastHudState?.running) {
+    updateBackgroundProgress({ ...lastHudState, paused: true });
+  } else {
+    refreshTrayMenu();
+  }
+  return true;
+}
+
+function resumeQueueRun(): boolean {
+  if (!queueRunning || !queuePaused) return false;
+  queuePaused = false;
+  if (activePauseStartedAt != null) {
+    activeTotalPausedMs += Date.now() - activePauseStartedAt;
+    activePauseStartedAt = null;
+  }
+  try {
+    currentWorker?.postMessage({ type: 'resume' });
+  } catch {
+    // ignore if worker already exited
+  }
+  wakeQueueWaiters();
+  send('queue-paused', { paused: false });
+  send('log', 'Queue resumed.');
+  if (lastHudState?.running) {
+    updateBackgroundProgress({ ...lastHudState, paused: false });
+  } else {
+    refreshTrayMenu();
+  }
+  return true;
+}
+
+function cancelQueueRun(): void {
+  cancelledAll = true;
+  queuePaused = false;
+  activePauseStartedAt = null;
+  wakeQueueWaiters();
+  send('queue-paused', { paused: false });
+  onnxDownloadAbort?.abort();
+  faceDownloadAbort?.abort();
+  current?.kill();
+  if (currentWorker) void currentWorker.terminate();
+}
 
 const watchService = new WatchFolderService({
   onFile: (filePath) => send('watch-file-detected', filePath),
@@ -113,7 +187,7 @@ function refreshTrayMenu() {
   if (!tray) return;
   const ws = watchService.getStatus();
   const statusLine = lastHudState?.running
-    ? `${Math.round(lastHudState.jobPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs}) · ${lastHudState.fileName}`
+    ? `${lastHudState.paused ? 'Paused · ' : ''}${Math.round(lastHudState.jobPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs}) · ${lastHudState.fileName}`
     : ws.active
       ? ws.paused
         ? 'Watch Folder paused'
@@ -121,7 +195,7 @@ function refreshTrayMenu() {
       : 'Idle';
   tray.setToolTip(
     lastHudState?.running
-      ? `XscalaR — ${Math.round(lastHudState.overallPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs})${lastHudState.etaSeconds != null ? ` · ETA ${formatDuration(lastHudState.etaSeconds)}` : ''}`
+      ? `XscalaR — ${lastHudState.paused ? 'Paused · ' : ''}${Math.round(lastHudState.overallPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs})${!lastHudState.paused && lastHudState.etaSeconds != null ? ` · ETA ${formatDuration(lastHudState.etaSeconds)}` : ''}`
       : `XscalaR — ${statusLine}`,
   );
   const template: Electron.MenuItemConstructorOptions[] = [
@@ -160,14 +234,15 @@ function refreshTrayMenu() {
   }
   if (queueRunning) {
     template.push({
-      label: 'Cancel Queue',
+      label: queuePaused ? 'Resume Queue' : 'Pause Queue',
       click: () => {
-        cancelledAll = true;
-        onnxDownloadAbort?.abort();
-        faceDownloadAbort?.abort();
-        current?.kill();
-        if (currentWorker) void currentWorker.terminate();
+        if (queuePaused) resumeQueueRun();
+        else pauseQueueRun();
       },
+    });
+    template.push({
+      label: 'Cancel Queue',
+      click: () => cancelQueueRun(),
     });
   }
   template.push({ type: 'separator' }, { label: 'Quit XscalaR', click: () => app.quit() });
@@ -188,17 +263,32 @@ function updateBackgroundProgress(state: HudProgressState | null) {
 
   const ratio = Math.max(0, Math.min(1, state.overallPercent / 100));
   if (win && !win.isDestroyed()) {
-    win.setProgressBar(ratio, { mode: 'normal' });
-    const etaPart = state.etaSeconds != null ? ` · ETA ${formatDuration(state.etaSeconds)}` : '';
+    if (taskbarProgressCache) {
+      win.setProgressBar(ratio, { mode: state.paused ? 'paused' : 'normal' });
+    } else {
+      win.setProgressBar(-1);
+    }
+    const pausedPrefix = state.paused ? 'Paused · ' : '';
+    const etaPart = !state.paused && state.etaSeconds != null ? ` · ETA ${formatDuration(state.etaSeconds)}` : '';
     const countPart = state.totalJobs > 1 ? ` (${state.jobIndex}/${state.totalJobs})` : '';
-    win.setTitle(`${Math.round(state.jobPercent)}%${countPart}${etaPart} · ${state.fileName} — XscalaR`);
+    win.setTitle(`${pausedPrefix}${Math.round(state.jobPercent)}%${countPart}${etaPart} · ${state.fileName} — XscalaR`);
   }
   miniHud.update(state, hudEnabledCache && isMainWindowInBackground());
   refreshTrayMenu();
 }
 
-function createSystemTray() {
-  if (tray) return;
+function syncSystemTray() {
+  if (!systemTrayCache) {
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+    return;
+  }
+  if (tray) {
+    refreshTrayMenu();
+    return;
+  }
   const iconPath = path.join(__dirname, '../../build/icon.png');
   const icoPath = path.join(__dirname, '../../build/icon.ico');
   const src = fs.existsSync(iconPath) ? iconPath : fs.existsSync(icoPath) ? icoPath : null;
@@ -495,9 +585,21 @@ async function executeModelTarget(
       {
         onWorker: (w) => {
           currentWorker = w;
+          if (w && queuePaused) {
+            try {
+              w.postMessage({ type: 'pause' });
+            } catch {
+              // ignore
+            }
+          }
         },
         onLog: callbacks.onLog,
         onProgress: callbacks.onProgress,
+        onPaused: (paused) => {
+          if (lastHudState?.running) {
+            updateBackgroundProgress({ ...lastHudState, paused });
+          }
+        },
         isCancelled: callbacks.isCancelled,
       },
     );
@@ -527,6 +629,7 @@ async function executeModelTarget(
     onLog: callbacks.onLog,
     onProgress: callbacks.onProgress,
     isCancelled: callbacks.isCancelled,
+    waitIfPaused: waitIfQueuePaused,
   };
 
   try {
@@ -695,6 +798,8 @@ async function executeWithOptionalEnsemble(
       },
     );
 
+    if (callbacks.isCancelled()) throw new Error('cancelled');
+    await waitIfQueuePaused();
     if (callbacks.isCancelled()) throw new Error('cancelled');
 
     callbacks.onLog(`[Ensemble 2/2] Running ${jobSettings.ensembleSecondaryModel}…`);
@@ -921,9 +1026,13 @@ async function runCropPreviewBatch(req: {
 
 async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?: Record<string, string> }) {
   queueRunning = true;
+  queuePaused = false;
+  activePauseStartedAt = null;
+  activeTotalPausedMs = 0;
   cancelledAll = false;
   cancelledJobIds.clear();
   miniHud.resetDismiss();
+  send('queue-paused', { paused: false });
   const diskSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
   const safeSettings: Settings = {
     ...DEFAULT_SETTINGS,
@@ -937,6 +1046,9 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     customOnnxModels: diskSettings.customOnnxModels || settings.customOnnxModels || [],
   };
   hudEnabledCache = safeSettings.floatingProgressHud !== false;
+  taskbarProgressCache = safeSettings.taskbarProgress !== false;
+  systemTrayCache = safeSettings.systemTray !== false;
+  syncSystemTray();
 
   const totalJobs = jobs.length;
   let processedJobs = 0;
@@ -947,6 +1059,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
   try {
   for (const job of jobs) {
+    await waitIfQueuePaused();
     if (cancelledAll || cancelledJobIds.has(job.id)) {
       processedJobs++;
       send('job-status', { id: job.id, status: 'cancelled', progress: undefined, etaSeconds: undefined });
@@ -965,10 +1078,20 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     }
 
     currentJobId = job.id;
+    activePauseStartedAt = null;
+    activeTotalPausedMs = 0;
     const jobIndex = processedJobs + 1;
     const fileName = path.basename(job.input);
     const startedAt = Date.now();
     const etaEstimator = new RollingEtaEstimator();
+    const activeElapsedMs = () =>
+      Math.max(
+        0,
+        Date.now() -
+          startedAt -
+          activeTotalPausedMs -
+          (activePauseStartedAt != null ? Date.now() - activePauseStartedAt : 0),
+      );
     const jobEngine = engineForModel(jobSettings.model, jobSettings.customOnnxModels);
     const providerLabel = isEnsembleActive(jobSettings)
       ? 'Ensemble blend'
@@ -1002,12 +1125,13 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       const res = await executeWithOptionalEnsemble(job, jobSettings, resumeDir, {
         onLog: (line) => send('log', line),
         onProgress: (pct) => {
-          const elapsedMs = Date.now() - startedAt;
+          const elapsedMs = activeElapsedMs();
           const displayPct = jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct;
-          const etaSeconds = etaEstimator.update(displayPct, elapsedMs) ?? undefined;
+          const etaSeconds = queuePaused ? undefined : (etaEstimator.update(displayPct, elapsedMs) ?? undefined);
           send('job-status', { id: job.id, status: 'running', progress: displayPct, etaSeconds, elapsedMs, engine: jobEngine });
           updateBackgroundProgress({
             running: true,
+            paused: queuePaused,
             fileName,
             jobIndex,
             totalJobs,
@@ -1021,6 +1145,8 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       });
 
       if (jobSettings.faceRestore && !isCancelled()) {
+        await waitIfQueuePaused();
+        if (isCancelled()) throw new Error('cancelled');
         const { detectorPath, faceModelPath, faceSpec } = await ensureFaceModelFiles(
           jobSettings.faceRestoreModel,
           (line) => send('log', line),
@@ -1147,9 +1273,13 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
 
   } finally {
     queueRunning = false;
+    queuePaused = false;
+    activePauseStartedAt = null;
+    wakeQueueWaiters();
     cancelledJobIds.clear();
+    send('queue-paused', { paused: false });
     updateBackgroundProgress(null);
-    if (batchFailed > 0 && win && !win.isDestroyed()) {
+    if (batchFailed > 0 && taskbarProgressCache && win && !win.isDestroyed()) {
       win.setProgressBar(1, { mode: 'error' });
       setTimeout(() => {
         if (!queueRunning && win && !win.isDestroyed()) win.setProgressBar(-1);
@@ -1205,19 +1335,23 @@ app.whenReady().then(() => {
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.susayoh.xscalar');
   }
-  hudEnabledCache = readObjectJson(settingsFile(), DEFAULT_SETTINGS).floatingProgressHud !== false;
-  createSystemTray();
+  const startupSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+  hudEnabledCache = startupSettings.floatingProgressHud !== false;
+  taskbarProgressCache = startupSettings.taskbarProgress !== false;
+  systemTrayCache = startupSettings.systemTray !== false;
+  syncSystemTray();
 
   ipcMain.handle('hud:restore', () => {
     restoreMainWindow();
     return true;
   });
+  ipcMain.handle('hud:toggle-pause', () => {
+    if (queuePaused) resumeQueueRun();
+    else pauseQueueRun();
+    return queuePaused;
+  });
   ipcMain.handle('hud:cancel', () => {
-    cancelledAll = true;
-    onnxDownloadAbort?.abort();
-    faceDownloadAbort?.abort();
-    current?.kill();
-    if (currentWorker) void currentWorker.terminate();
+    cancelQueueRun();
     return true;
   });
   ipcMain.handle('hud:dismiss', () => {
@@ -1251,8 +1385,12 @@ app.whenReady().then(() => {
     writeJson(settingsFile(), merged);
     watchService.setOutputDir(merged.outputDir);
     hudEnabledCache = merged.floatingProgressHud !== false;
+    taskbarProgressCache = merged.taskbarProgress !== false;
+    systemTrayCache = merged.systemTray !== false;
     if (!hudEnabledCache) miniHud.hide();
-    refreshTrayMenu();
+    if (!taskbarProgressCache && win && !win.isDestroyed()) win.setProgressBar(-1);
+    syncSystemTray();
+    if (lastHudState?.running) updateBackgroundProgress(lastHudState);
     return merged;
   });
 
@@ -1513,12 +1651,10 @@ app.whenReady().then(() => {
     void runQueue([job], settings, { resumeMap });
     return true;
   });
+  ipcMain.handle('queue:pause', () => pauseQueueRun());
+  ipcMain.handle('queue:resume', () => resumeQueueRun());
   ipcMain.handle('queue:cancel', () => {
-    cancelledAll = true;
-    onnxDownloadAbort?.abort();
-    faceDownloadAbort?.abort();
-    current?.kill();
-    if (currentWorker) void currentWorker.terminate();
+    cancelQueueRun();
     return true;
   });
   ipcMain.handle('job:cancel', (_e, jobId: string) => {

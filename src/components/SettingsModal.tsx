@@ -1160,6 +1160,14 @@ export function SettingsModal({
               />
               <span className="text-xs text-[#ECEAE4]">Auto-open output folder when batch finishes</span>
             </label>
+          </section>
+
+          {/* Background Progress */}
+          <section className={sectionCard}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={sectionTitle}>Background Progress</span>
+              <span className="text-[10px] font-mono text-[#6E6A63]">While XscalaR is minimized or unfocused</span>
+            </div>
             <label className="flex items-center gap-2.5 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1168,7 +1176,29 @@ export function SettingsModal({
                 className="accent-[#D97757] w-3.5 h-3.5 rounded"
               />
               <span className="text-xs text-[#ECEAE4]">
-                Show floating mini progress bar when XscalaR is in the background
+                Floating mini progress pill (always-on-top, draggable, with Pause/Resume)
+              </span>
+            </label>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.taskbarProgress}
+                onChange={(e) => onSave({ ...settings, taskbarProgress: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">
+                Windows taskbar progress bar (turns amber when paused)
+              </span>
+            </label>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.systemTray}
+                onChange={(e) => onSave({ ...settings, systemTray: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">
+                System tray icon with live tooltip and quick Pause/Cancel menu
               </span>
             </label>
           </section>

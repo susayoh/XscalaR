@@ -52,6 +52,33 @@ const port = parentPort!;
 const sendLog = (line: string) => port.postMessage({ type: 'log', line });
 const sendProgress = (pct: number) => port.postMessage({ type: 'progress', pct });
 
+let isPaused = false;
+let resumeResolvers: Array<() => void> = [];
+
+port.on('message', (msg: { type?: string }) => {
+  if (!msg) return;
+  if (msg.type === 'pause') {
+    isPaused = true;
+  } else if (msg.type === 'resume') {
+    isPaused = false;
+    const list = resumeResolvers;
+    resumeResolvers = [];
+    for (const r of list) r();
+  }
+});
+
+async function waitIfPaused(label: string): Promise<void> {
+  if (!isPaused) return;
+  sendLog(`PAUSED ${label}`);
+  port.postMessage({ type: 'paused', paused: true });
+  await new Promise<void>((resolve) => {
+    if (!isPaused) resolve();
+    else resumeResolvers.push(resolve);
+  });
+  sendLog(`RESUMED ${label}`);
+  port.postMessage({ type: 'paused', paused: false });
+}
+
 function extractSubRgba(src: Buffer, srcW: number, x: number, y: number, w: number, h: number): Buffer {
   const out = Buffer.alloc(w * h * 4);
   for (let row = 0; row < h; row++) {
@@ -323,6 +350,7 @@ async function run() {
   const startedAt = Date.now();
   try {
     for (let i = 0; i < tiles.length; i++) {
+      await waitIfPaused(`before ONNX tile #${i + 1}/${tiles.length}`);
       const tile = tiles[i];
       const tileCachePath = path.join(tmpDir, `tile-${i}.raw`);
       const tileWOut = tile.width * scale;
@@ -464,15 +492,20 @@ async function run() {
     });
   } finally {
     await releaseSession();
+    port.removeAllListeners('message');
     if (succeeded) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 }
 
-run().catch((err) => {
-  port.postMessage({
-    type: 'error',
-    message: err instanceof Error ? err.message : String(err),
+run()
+  .catch((err) => {
+    port.postMessage({
+      type: 'error',
+      message: err instanceof Error ? err.message : String(err),
+    });
+  })
+  .finally(() => {
+    port.removeAllListeners('message');
   });
-});

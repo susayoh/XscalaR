@@ -71,6 +71,7 @@ export interface RunEngineCallbacks {
   onLog: (line: string) => void;
   onProgress: (pct: number) => void;
   isCancelled: () => boolean;
+  waitIfPaused?: () => Promise<void>;
 }
 
 export function crc32(buf: Buffer, initial = 0xffffffff): number {
@@ -712,6 +713,7 @@ export async function upscaleWithOverlappedTiles(
     let completedSoFar = doneBefore;
 
     for (let chunkStart = 0; chunkStart < pendingIndices.length; chunkStart += CHUNK_SIZE) {
+      if (cb.waitIfPaused) await cb.waitIfPaused();
       if (cb.isCancelled()) throw new Error('cancelled');
       const chunkIndices = pendingIndices.slice(chunkStart, chunkStart + CHUNK_SIZE);
       fs.rmSync(batchInDir, { recursive: true, force: true });
@@ -765,6 +767,7 @@ export async function upscaleWithOverlappedTiles(
       }
 
       for (const i of chunkIndices) {
+        if (cb.waitIfPaused) await cb.waitIfPaused();
         if (cb.isCancelled()) throw new Error('cancelled');
         const tile = targetTiles[i];
         const expected = { width: tile.width * engineScale, height: tile.height * engineScale };
@@ -853,6 +856,7 @@ export async function upscaleWithOverlappedTiles(
     if (flags.length > 0) {
       log(`Sharpness/overlap audit flagged ${flags.length} tile(s): ${flags.map((f) => `#${f.index + 1} (${f.reasons.join(', ')})`).join('; ')}`);
       for (const flag of flags) {
+        if (cb.waitIfPaused) await cb.waitIfPaused();
         if (cb.isCancelled()) throw new Error('cancelled');
         flaggedTiles.push(flag.index);
         const tile = tiles[flag.index];

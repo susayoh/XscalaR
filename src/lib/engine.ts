@@ -179,6 +179,8 @@ export interface Settings {
   notifyOnComplete: boolean;
   autoOpenOutputOnComplete: boolean;
   floatingProgressHud: boolean;
+  taskbarProgress: boolean;
+  systemTray: boolean;
   watchFolderPath: string;
   watchFolderEnabled: boolean;
   watchFolderAutoRun: boolean;
@@ -219,6 +221,8 @@ export const DEFAULT_SETTINGS: Settings = {
   notifyOnComplete: true,
   autoOpenOutputOnComplete: false,
   floatingProgressHud: true,
+  taskbarProgress: true,
+  systemTray: true,
   watchFolderPath: '',
   watchFolderEnabled: false,
   watchFolderAutoRun: true,

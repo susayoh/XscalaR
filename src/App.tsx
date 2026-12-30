@@ -58,6 +58,7 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cropPreviewOpen, setCropPreviewOpen] = useState(false);
@@ -280,6 +281,7 @@ export default function App() {
 
     const offQueueDone = b.onQueueDone(() => {
       setRunning(false);
+      setPaused(false);
       const runMeta = activeRunMetaRef.current;
       activeRunMetaRef.current = null;
       if (runMeta) {
@@ -323,6 +325,10 @@ export default function App() {
         }
       }
     });
+
+    const offQueuePaused = b.onQueuePaused
+      ? b.onQueuePaused((p) => setPaused(Boolean(p.paused)))
+      : () => {};
 
     const offWatchStatus = b.onWatchStatus ? b.onWatchStatus(setWatchStatus) : () => {};
     const offWatchFile = b.onWatchFile
@@ -376,6 +382,7 @@ export default function App() {
       offFaceDownload();
       offWatchStatus();
       offWatchFile();
+      offQueuePaused();
     };
   }, [hydrateItemAssets, loadImageUrl, refreshEngineExists, showNotice]);
 
@@ -852,8 +859,23 @@ export default function App() {
           disabled={running || !items.length}
           onClick={() => void runAll()}
         >
-          {running ? 'Upscaling…' : 'Upscale All'}
+          {running ? (paused ? 'Paused' : 'Upscaling…') : 'Upscale All'}
         </button>
+        {running && (
+          <button
+            className={
+              paused
+                ? btn + ' !border-[#E5A93C]/70 !bg-[#E5A93C]/15 !text-[#E5A93C]'
+                : btn
+            }
+            onClick={() =>
+              void (paused ? bridge()?.resumeQueue?.() : bridge()?.pauseQueue?.())
+            }
+            title={paused ? 'Resume upscaling from next tile' : 'Pause upscaling after the current tile finishes'}
+          >
+            {paused ? 'Resume' : 'Pause'}
+          </button>
+        )}
         <button className={btn} disabled={!running} onClick={() => void bridge()?.cancelQueue()}>
           Cancel All
         </button>
