@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, Notification, protocol, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, protocol, shell, Tray } from 'electron';
 import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -11,9 +11,11 @@ import {
   clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
+  computeOverallBatchProgress,
   CropPreviewVariant,
   DEFAULT_SETTINGS,
   downscaleHalfSize,
+  formatDuration,
   gpuModelKey,
   HistoryEntry,
   isEnsembleActive,
@@ -37,6 +39,7 @@ import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
 import { runFaceRestoreInWorker } from './face-runner';
 import { cleanupTempFiles, measureDiskUsage } from './maintenance';
+import { HudProgressState, MiniProgressHud } from './mini-hud';
 import { WatchFolderService } from './watch-folder';
 import {
   deleteModelBySpec,
@@ -68,6 +71,10 @@ let currentWorker: Worker | null = null;
 let onnxDownloadAbort: AbortController | null = null;
 
 let win: BrowserWindow | null = null;
+let tray: Tray | null = null;
+const miniHud = new MiniProgressHud();
+let lastHudState: HudProgressState | null = null;
+let hudEnabledCache = DEFAULT_SETTINGS.floatingProgressHud;
 let current: ChildProcess | null = null;
 let currentJobId: string | null = null;
 let queueRunning = false;
@@ -79,9 +86,131 @@ let cropPreviewRunning = false;
 
 const watchService = new WatchFolderService({
   onFile: (filePath) => send('watch-file-detected', filePath),
-  onStatus: (status) => send('watch-status', status),
+  onStatus: (status) => {
+    send('watch-status', status);
+    refreshTrayMenu();
+  },
   onLog: (line) => send('log', line),
 });
+
+function restoreMainWindow() {
+  if (!win || win.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  miniHud.hide();
+}
+
+function isMainWindowInBackground(): boolean {
+  if (!win || win.isDestroyed()) return true;
+  return win.isMinimized() || !win.isVisible() || !win.isFocused();
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const ws = watchService.getStatus();
+  const statusLine = lastHudState?.running
+    ? `${Math.round(lastHudState.jobPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs}) · ${lastHudState.fileName}`
+    : ws.active
+      ? ws.paused
+        ? 'Watch Folder paused'
+        : 'Watching folder…'
+      : 'Idle';
+  tray.setToolTip(
+    lastHudState?.running
+      ? `XscalaR — ${Math.round(lastHudState.overallPercent)}% (${lastHudState.jobIndex}/${lastHudState.totalJobs})${lastHudState.etaSeconds != null ? ` · ETA ${formatDuration(lastHudState.etaSeconds)}` : ''}`
+      : `XscalaR — ${statusLine}`,
+  );
+  const template: Electron.MenuItemConstructorOptions[] = [
+    { label: statusLine, enabled: false },
+    { type: 'separator' },
+    { label: 'Show XscalaR', click: () => restoreMainWindow() },
+    {
+      label: 'Floating mini progress bar',
+      type: 'checkbox',
+      checked: hudEnabledCache,
+      click: (item) => {
+        hudEnabledCache = item.checked;
+        const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
+        const next: Settings = { ...s, floatingProgressHud: item.checked };
+        writeJson(settingsFile(), next);
+        send('settings-updated', next);
+        if (item.checked) {
+          miniHud.resetDismiss();
+          if (lastHudState?.running && isMainWindowInBackground()) {
+            miniHud.showIfRunning(true);
+          }
+        } else {
+          miniHud.hide();
+        }
+      },
+    },
+  ];
+  if (ws.active) {
+    template.push({
+      label: ws.paused ? 'Resume Watch Folder' : 'Pause Watch Folder',
+      click: () => {
+        if (watchService.getStatus().paused) watchService.resume();
+        else watchService.pause();
+      },
+    });
+  }
+  if (queueRunning) {
+    template.push({
+      label: 'Cancel Queue',
+      click: () => {
+        cancelledAll = true;
+        onnxDownloadAbort?.abort();
+        faceDownloadAbort?.abort();
+        current?.kill();
+        if (currentWorker) void currentWorker.terminate();
+      },
+    });
+  }
+  template.push({ type: 'separator' }, { label: 'Quit XscalaR', click: () => app.quit() });
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function updateBackgroundProgress(state: HudProgressState | null) {
+  lastHudState = state;
+  if (!state || !state.running) {
+    if (win && !win.isDestroyed()) {
+      win.setProgressBar(-1);
+      win.setTitle('XscalaR');
+    }
+    miniHud.hide();
+    refreshTrayMenu();
+    return;
+  }
+
+  const ratio = Math.max(0, Math.min(1, state.overallPercent / 100));
+  if (win && !win.isDestroyed()) {
+    win.setProgressBar(ratio, { mode: 'normal' });
+    const etaPart = state.etaSeconds != null ? ` · ETA ${formatDuration(state.etaSeconds)}` : '';
+    const countPart = state.totalJobs > 1 ? ` (${state.jobIndex}/${state.totalJobs})` : '';
+    win.setTitle(`${Math.round(state.jobPercent)}%${countPart}${etaPart} · ${state.fileName} — XscalaR`);
+  }
+  miniHud.update(state, hudEnabledCache && isMainWindowInBackground());
+  refreshTrayMenu();
+}
+
+function createSystemTray() {
+  if (tray) return;
+  const iconPath = path.join(__dirname, '../../build/icon.png');
+  const icoPath = path.join(__dirname, '../../build/icon.ico');
+  const src = fs.existsSync(iconPath) ? iconPath : fs.existsSync(icoPath) ? icoPath : null;
+  if (!src) return;
+  const img = nativeImage.createFromPath(src);
+  if (img.isEmpty()) return;
+  const trayImg = process.platform === 'win32' ? img.resize({ width: 16, height: 16, quality: 'best' }) : img;
+  tray = new Tray(trayImg);
+  tray.on('click', () => restoreMainWindow());
+  tray.on('double-click', () => restoreMainWindow());
+  refreshTrayMenu();
+}
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const historyFile = () => path.join(app.getPath('userData'), 'history.json');
@@ -794,6 +923,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
   queueRunning = true;
   cancelledAll = false;
   cancelledJobIds.clear();
+  miniHud.resetDismiss();
   const diskSettings = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
   const safeSettings: Settings = {
     ...DEFAULT_SETTINGS,
@@ -806,16 +936,19 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     lastOnnxTileByProviderModel: diskSettings.lastOnnxTileByProviderModel || settings.lastOnnxTileByProviderModel || {},
     customOnnxModels: diskSettings.customOnnxModels || settings.customOnnxModels || [],
   };
+  hudEnabledCache = safeSettings.floatingProgressHud !== false;
 
+  const totalJobs = jobs.length;
+  let processedJobs = 0;
   let batchCompleted = 0;
   let batchSkipped = 0;
   let batchFailed = 0;
   let firstCompletedOutputDir: string | null = null;
 
   try {
-
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
+      processedJobs++;
       send('job-status', { id: job.id, status: 'cancelled', progress: undefined, etaSeconds: undefined });
       continue;
     }
@@ -825,15 +958,23 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     if (!resumeDir && jobSettings.skipExisting && fs.existsSync(job.output)) {
       const outputStat = statImage(job.output);
       batchSkipped++;
+      processedJobs++;
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
       send('log', `SKIP (exists): ${job.output}`);
       continue;
     }
 
     currentJobId = job.id;
+    const jobIndex = processedJobs + 1;
+    const fileName = path.basename(job.input);
     const startedAt = Date.now();
     const etaEstimator = new RollingEtaEstimator();
     const jobEngine = engineForModel(jobSettings.model, jobSettings.customOnnxModels);
+    const providerLabel = isEnsembleActive(jobSettings)
+      ? 'Ensemble blend'
+      : jobEngine === 'onnx'
+        ? `ONNX · ${jobSettings.onnxProvider === 'dml' ? 'DirectML' : 'CPU'}`
+        : 'NCNN · Vulkan';
 
     send('job-status', {
       id: job.id,
@@ -842,6 +983,15 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       etaSeconds: undefined,
       error: undefined,
       engine: jobEngine,
+    });
+    updateBackgroundProgress({
+      running: true,
+      fileName,
+      jobIndex,
+      totalJobs,
+      jobPercent: 0,
+      overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, 0),
+      provider: providerLabel,
     });
 
     const isCancelled = () => cancelledAll || cancelledJobIds.has(job.id);
@@ -856,6 +1006,16 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
           const displayPct = jobSettings.faceRestore ? Math.min(92, pct * 0.92) : pct;
           const etaSeconds = etaEstimator.update(displayPct, elapsedMs) ?? undefined;
           send('job-status', { id: job.id, status: 'running', progress: displayPct, etaSeconds, elapsedMs, engine: jobEngine });
+          updateBackgroundProgress({
+            running: true,
+            fileName,
+            jobIndex,
+            totalJobs,
+            jobPercent: displayPct,
+            overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, displayPct),
+            etaSeconds,
+            provider: providerLabel,
+          });
         },
         isCancelled,
       });
@@ -872,6 +1032,15 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
           progress: 94,
           elapsedMs: Date.now() - startedAt,
           engine: jobEngine,
+        });
+        updateBackgroundProgress({
+          running: true,
+          fileName,
+          jobIndex,
+          totalJobs,
+          jobPercent: 94,
+          overallPercent: computeOverallBatchProgress(processedJobs, totalJobs, 94),
+          provider: `Face restore (${faceSpec.displayName})`,
         });
         await runFaceRestoreInWorker(
           {
@@ -937,6 +1106,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         send('log', `ERROR ${job.input}: ${msg}`);
       }
     } finally {
+      processedJobs++;
       currentJobId = null;
     }
   }
@@ -978,6 +1148,13 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
   } finally {
     queueRunning = false;
     cancelledJobIds.clear();
+    updateBackgroundProgress(null);
+    if (batchFailed > 0 && win && !win.isDestroyed()) {
+      win.setProgressBar(1, { mode: 'error' });
+      setTimeout(() => {
+        if (!queueRunning && win && !win.isDestroyed()) win.setProgressBar(-1);
+      }, 4000);
+    }
     send('queue-done', {});
   }
 }
@@ -1005,6 +1182,20 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+  win.on('blur', () => {
+    if (queueRunning && hudEnabledCache) miniHud.showIfRunning(true);
+  });
+  win.on('minimize', () => {
+    if (queueRunning && hudEnabledCache) miniHud.showIfRunning(true);
+  });
+  win.on('focus', () => miniHud.hide());
+  win.on('restore', () => {
+    if (win?.isFocused()) miniHud.hide();
+  });
+  win.on('closed', () => {
+    win = null;
+    miniHud.hide();
+  });
   const dev = process.env.VITE_DEV_SERVER_URL;
   if (dev) void win.loadURL(dev);
   else void win.loadFile(path.join(__dirname, '../../dist/index.html'));
@@ -1014,6 +1205,25 @@ app.whenReady().then(() => {
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.susayoh.xscalar');
   }
+  hudEnabledCache = readObjectJson(settingsFile(), DEFAULT_SETTINGS).floatingProgressHud !== false;
+  createSystemTray();
+
+  ipcMain.handle('hud:restore', () => {
+    restoreMainWindow();
+    return true;
+  });
+  ipcMain.handle('hud:cancel', () => {
+    cancelledAll = true;
+    onnxDownloadAbort?.abort();
+    faceDownloadAbort?.abort();
+    current?.kill();
+    if (currentWorker) void currentWorker.terminate();
+    return true;
+  });
+  ipcMain.handle('hud:dismiss', () => {
+    miniHud.dismissForCurrentRun();
+    return true;
+  });
   // Fast zero-base64 local image streaming for large outputs (e.g. 65 MP PNGs)
   protocol.handle('xscalar-img', (request) => {
     try {
@@ -1040,6 +1250,9 @@ app.whenReady().then(() => {
     };
     writeJson(settingsFile(), merged);
     watchService.setOutputDir(merged.outputDir);
+    hudEnabledCache = merged.floatingProgressHud !== false;
+    if (!hudEnabledCache) miniHud.hide();
+    refreshTrayMenu();
     return merged;
   });
 
@@ -1439,6 +1652,11 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   cancelledAll = true;
   watchService.stop();
+  miniHud.destroy();
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   try {
     const s = readObjectJson(settingsFile(), DEFAULT_SETTINGS);
     if (s.watchFolderEnabled) {

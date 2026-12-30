@@ -33,6 +33,7 @@ import {
   clampJpgQuality,
   computeComparisonExportLayout,
   computeJobOutputPath,
+  computeOverallBatchProgress,
   computePixelStats,
   computeShiftedTileGrid,
   computeTileGrid,
@@ -141,6 +142,10 @@ describe('engine', () => {
     expect(formatDuration(135)).toBe('2m 15s');
     expect(formatDuration(3720)).toBe('1h 02m');
     expect(formatDuration(null)).toBe('—');
+    expect(computeOverallBatchProgress(0, 4, 50)).toBeCloseTo(12.5, 4);
+    expect(computeOverallBatchProgress(1, 4, 50)).toBeCloseTo(37.5, 4);
+    expect(computeOverallBatchProgress(4, 4, 100)).toBe(100);
+    expect(computeOverallBatchProgress(0, 0, 50)).toBe(0);
   });
 
   it('computes smooth rolling ETA ignoring cold-start warmup spikes', () => {

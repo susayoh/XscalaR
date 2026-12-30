@@ -178,6 +178,7 @@ export interface Settings {
   ensembleWeight: number;
   notifyOnComplete: boolean;
   autoOpenOutputOnComplete: boolean;
+  floatingProgressHud: boolean;
   watchFolderPath: string;
   watchFolderEnabled: boolean;
   watchFolderAutoRun: boolean;
@@ -217,6 +218,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ensembleWeight: 0.5,
   notifyOnComplete: true,
   autoOpenOutputOnComplete: false,
+  floatingProgressHud: true,
   watchFolderPath: '',
   watchFolderEnabled: false,
   watchFolderAutoRun: true,
@@ -956,6 +958,17 @@ export function estimateEtaSeconds(progress: number | undefined, elapsedMs: numb
   const remainingMs = (elapsedMs / progress) * (100 - progress);
   if (!Number.isFinite(remainingMs) || remainingMs < 0) return null;
   return Math.max(0, Math.round(remainingMs / 1000));
+}
+
+export function computeOverallBatchProgress(
+  completedJobs: number,
+  totalJobs: number,
+  currentJobPercent = 0,
+): number {
+  if (!Number.isFinite(totalJobs) || totalJobs <= 0) return 0;
+  const safeDone = Math.max(0, Math.min(totalJobs, completedJobs));
+  const safePct = Math.max(0, Math.min(100, Number.isFinite(currentJobPercent) ? currentJobPercent : 0));
+  return Math.max(0, Math.min(100, ((safeDone + safePct / 100) / totalJobs) * 100));
 }
 
 export interface EtaSample {

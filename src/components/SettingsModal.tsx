@@ -1160,6 +1160,17 @@ export function SettingsModal({
               />
               <span className="text-xs text-[#ECEAE4]">Auto-open output folder when batch finishes</span>
             </label>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.floatingProgressHud}
+                onChange={(e) => onSave({ ...settings, floatingProgressHud: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">
+                Show floating mini progress bar when XscalaR is in the background
+              </span>
+            </label>
           </section>
 
           {/* Watch Folder Mode */}
