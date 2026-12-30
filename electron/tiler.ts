@@ -730,12 +730,13 @@ export async function upscaleWithOverlappedTiles(
         fs.writeFileSync(path.join(batchInDir, name), cropped.toPNG());
       }
 
+      const runBatchTile = Math.min(cropSize, activeTileSize > 0 ? activeTileSize : cropSize);
       const batchArgs = buildArgs(
         { input: batchInDir, output: batchOutDir },
         runSettings,
-        { scale: engineScale, format: 'png', tileSize: cropSize, threads: effectiveThreads },
+        { scale: engineScale, format: 'png', tileSize: runBatchTile, threads: effectiveThreads },
       );
-      log(`BATCH ${Math.floor(chunkStart / CHUNK_SIZE) + 1}/${Math.ceil(pendingIndices.length / CHUNK_SIZE)} (${chunkIndices.length} tiles): $ ${settings.exePath} ${batchArgs.join(' ')}`);
+      log(`BATCH ${Math.floor(chunkStart / CHUNK_SIZE) + 1}/${Math.ceil(pendingIndices.length / CHUNK_SIZE)} (${chunkIndices.length} tiles, -t ${runBatchTile}): $ ${settings.exePath} ${batchArgs.join(' ')}`);
 
       const pollTimer = setInterval(() => {
         try {
@@ -763,7 +764,15 @@ export async function upscaleWithOverlappedTiles(
       } catch (err) {
         if (cb.isCancelled()) throw err;
         batchErr = err;
-        log(`Batch chunk error (${err instanceof Error ? err.message : err}) — verifying every tile and retrying failures individually`);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof VulkanRuntimeError || /vkAllocateMemory|out of device memory/i.test(msg)) {
+          const nextTile = nextFallbackTileSize(runBatchTile);
+          if (nextTile !== null && nextTile < activeTileSize) {
+            log(`Vulkan VRAM limit hit at -t ${runBatchTile} — lowering active tile size to -t ${nextTile} for remaining retries & chunks`);
+            activeTileSize = nextTile;
+          }
+        }
+        log(`Batch chunk error (${msg}) — keeping verified tiles and retrying only failures individually`);
       } finally {
         clearInterval(pollTimer);
       }
@@ -779,7 +788,8 @@ export async function upscaleWithOverlappedTiles(
         const tileInStats = tileInStatsMap.get(i);
 
         let verified = false;
-        if (!batchErr && fs.existsSync(producedPath)) {
+        // Keep any tile that already finished cleanly before a batch error instead of re-running all 16!
+        if (fs.existsSync(producedPath)) {
           try {
             validateImageFile(producedPath, tileInStats, expected);
             fs.renameSync(producedPath, destPath);
@@ -795,7 +805,7 @@ export async function upscaleWithOverlappedTiles(
           const cropped = srcImg.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
           fs.writeFileSync(singleIn, cropped.toPNG());
           try {
-            const retryStartTile = batchErr ? (nextFallbackTileSize(cropSize) ?? 128) : cropSize;
+            const retryStartTile = Math.min(cropSize, activeTileSize > 0 ? activeTileSize : cropSize);
             const res = await runEngineWithRetry(
               singleIn,
               destPath,
@@ -950,7 +960,7 @@ export async function upscaleWithOverlappedTiles(
         usedTiling: true,
         tileCount: tiles.length,
         shiftedTileCount: shiftedTiles.length,
-        usedTileSize: cropSize,
+        usedTileSize: Math.min(cropSize, activeTileSize > 0 ? activeTileSize : cropSize),
         retries: totalRetries,
         outputWidth: half.width,
         outputHeight: half.height,
@@ -972,7 +982,7 @@ export async function upscaleWithOverlappedTiles(
       usedTiling: true,
       tileCount: tiles.length,
       shiftedTileCount: shiftedTiles.length,
-      usedTileSize: cropSize,
+      usedTileSize: Math.min(cropSize, activeTileSize > 0 ? activeTileSize : cropSize),
       retries: totalRetries,
       outputWidth: outW,
       outputHeight: outH,
