@@ -176,6 +176,8 @@ export interface Settings {
   ensembleEnabled: boolean;
   ensembleSecondaryModel: Model;
   ensembleWeight: number;
+  notifyOnComplete: boolean;
+  autoOpenOutputOnComplete: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -210,6 +212,8 @@ export const DEFAULT_SETTINGS: Settings = {
   ensembleEnabled: false,
   ensembleSecondaryModel: 'realesrgan-x4plus',
   ensembleWeight: 0.5,
+  notifyOnComplete: true,
+  autoOpenOutputOnComplete: false,
 };
 
 export function parseGpuName(line: string): string | null {

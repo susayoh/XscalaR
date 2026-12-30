@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, protocol, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, Notification, protocol, shell } from 'electron';
 import { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -36,6 +36,7 @@ import {
 import { engineForModel, NCNN_MODELS, resolveModel } from '../src/lib/models';
 import { detectEngine, downloadEngine } from './engine-manager';
 import { runFaceRestoreInWorker } from './face-runner';
+import { cleanupTempFiles, measureDiskUsage } from './maintenance';
 import {
   deleteModelBySpec,
   deleteOnnxModel,
@@ -786,6 +787,11 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     customOnnxModels: diskSettings.customOnnxModels || settings.customOnnxModels || [],
   };
 
+  let batchCompleted = 0;
+  let batchSkipped = 0;
+  let batchFailed = 0;
+  let firstCompletedOutputDir: string | null = null;
+
   for (const job of jobs) {
     if (cancelledAll || cancelledJobIds.has(job.id)) {
       send('job-status', { id: job.id, status: 'cancelled', progress: undefined, etaSeconds: undefined });
@@ -796,6 +802,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     const resumeDir = options?.resumeMap?.[job.id] ?? job.resumeDir;
     if (!resumeDir && jobSettings.skipExisting && fs.existsSync(job.output)) {
       const outputStat = statImage(job.output);
+      batchSkipped++;
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
       send('log', `SKIP (exists): ${job.output}`);
       continue;
@@ -865,6 +872,10 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       }
 
       const elapsedMs = Date.now() - startedAt;
+      batchCompleted++;
+      if (!firstCompletedOutputDir) {
+        firstCompletedOutputDir = path.dirname(job.output);
+      }
       send('job-status', {
         id: job.id,
         status: 'done',
@@ -898,6 +909,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
       if (wasCancelled) {
         send('log', `CANCELLED ${job.input}`);
       } else {
+        batchFailed++;
         send('log', `ERROR ${job.input}: ${msg}`);
       }
     } finally {
@@ -905,8 +917,49 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     }
   }
 
+  const totalFinished = batchCompleted + batchSkipped + batchFailed;
+  if (totalFinished > 0 && !cancelledAll) {
+    if (safeSettings.notifyOnComplete && Notification.isSupported()) {
+      try {
+        const iconPath = path.join(__dirname, '../../build/icon.png');
+        const parts: string[] = [];
+        if (batchCompleted > 0) parts.push(`${batchCompleted} done`);
+        if (batchSkipped > 0) parts.push(`${batchSkipped} skipped`);
+        if (batchFailed > 0) parts.push(`${batchFailed} failed`);
+        const notif = new Notification({
+          title: 'XscalaR — Batch complete',
+          body: parts.join(' · '),
+          icon: fs.existsSync(iconPath) ? iconPath : undefined,
+        });
+        notif.on('click', () => {
+          if (win && !win.isDestroyed()) {
+            if (win.isMinimized()) win.restore();
+            win.focus();
+          }
+        });
+        notif.show();
+      } catch {
+        // ignore notification errors on unsupported desktops
+      }
+    }
+    if (safeSettings.autoOpenOutputOnComplete && batchCompleted > 0) {
+      const targetDir = firstCompletedOutputDir || safeSettings.outputDir;
+      if (targetDir && fs.existsSync(targetDir)) {
+        void shell.openPath(targetDir);
+      }
+    }
+  }
+
   cancelledJobIds.clear();
   send('queue-done', {});
+}
+
+function getAppIconPath(): string | undefined {
+  const candidates = [
+    path.join(__dirname, '../../build/icon.ico'),
+    path.join(__dirname, '../../build/icon.png'),
+  ];
+  return candidates.find((p) => fs.existsSync(p));
 }
 
 function createWindow() {
@@ -917,6 +970,7 @@ function createWindow() {
     minHeight: 680,
     backgroundColor: '#1A1917',
     autoHideMenuBar: true,
+    icon: getAppIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -929,6 +983,9 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.susayoh.xscalar');
+  }
   // Fast zero-base64 local image streaming for large outputs (e.g. 65 MP PNGs)
   protocol.handle('xscalar-img', (request) => {
     try {
@@ -1283,6 +1340,20 @@ app.whenReady().then(() => {
       return { savedPath: r.filePath };
     },
   );
+
+  ipcMain.handle('maintenance:get-disk-usage', () =>
+    measureDiskUsage({ userDataDir: app.getPath('userData'), tempDir: os.tmpdir() }),
+  );
+  ipcMain.handle('maintenance:cleanup-temp', () => {
+    if (currentJobId || cropPreviewRunning) {
+      throw new Error('Cannot clean temp files while an upscale or crop preview is running.');
+    }
+    return cleanupTempFiles({ userDataDir: app.getPath('userData'), tempDir: os.tmpdir() });
+  });
+  ipcMain.handle('maintenance:open-user-data', () => {
+    void shell.openPath(app.getPath('userData'));
+    return true;
+  });
 
   ipcMain.handle('open-output', (_e, p: string) => {
     if (p && fs.existsSync(p)) shell.showItemInFolder(p);

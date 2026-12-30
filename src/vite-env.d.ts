@@ -81,6 +81,20 @@ export interface CropPreviewProgressEvent {
   error?: string;
 }
 
+export interface DiskCategoryStat {
+  bytes: number;
+  fileCount: number;
+}
+
+export interface DiskUsageReport {
+  engine: DiskCategoryStat;
+  onnxModels: DiskCategoryStat;
+  faceModels: DiskCategoryStat;
+  pasted: DiskCategoryStat;
+  temp: DiskCategoryStat;
+  totalBytes: number;
+}
+
 export interface XscalarBridge {
   getSettings(): Promise<Settings>;
   setSettings(s: Settings): Promise<Settings>;
@@ -128,6 +142,9 @@ export interface XscalarBridge {
     format: 'png' | 'jpg';
     dataUrl: string;
   }): Promise<{ savedPath: string | null }>;
+  getDiskUsage?(): Promise<DiskUsageReport>;
+  cleanupTempFiles?(): Promise<{ freedBytes: number; removedEntries: number; usage: DiskUsageReport }>;
+  openUserData?(): Promise<boolean>;
   openOutput(p: string): Promise<boolean>;
   copy(t: string): Promise<boolean>;
   pathForFile(f: File): string;

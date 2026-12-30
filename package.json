@@ -13,6 +13,8 @@
     "files": [
       "dist/**",
       "dist-electron/**",
+      "build/icon.png",
+      "build/icon.ico",
       "package.json",
       "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**",
       "!node_modules/onnxruntime-node/bin/napi-v6/linux/**",
@@ -20,6 +22,7 @@
     ],
     "productName": "XscalaR",
     "win": {
+      "icon": "build/icon.ico",
       "signAndEditExecutable": false,
       "target": "portable"
     }

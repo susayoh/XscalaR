@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { cleanupTempFiles, isXscalarTempName, measureDiskUsage } from '../electron/maintenance';
 import {
   applyAffine,
   buildFeatheredFaceMask,
@@ -500,5 +504,35 @@ describe('engine', () => {
     expect(sbs.headerHeight).toBeGreaterThanOrEqual(40);
     expect(sbs.beforeRect.h).toBe(sbs.afterRect.h);
     expect(sbs.afterRect.x).toBe(sbs.beforeRect.w + sbs.gap);
+  });
+
+  it('measures disk usage and cleans only xscalar-* temp entries', () => {
+    expect(isXscalarTempName('xscalar-tiles-abc')).toBe(true);
+    expect(isXscalarTempName('XSCALAR-ensemble-123')).toBe(true);
+    expect(isXscalarTempName('other-app-temp')).toBe(false);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-test-maint-'));
+    const userDataDir = path.join(root, 'userData');
+    const tempDir = path.join(root, 'temp');
+    try {
+      fs.mkdirSync(path.join(userDataDir, 'models', 'onnx'), { recursive: true });
+      fs.writeFileSync(path.join(userDataDir, 'models', 'onnx', 'a.onnx'), Buffer.alloc(1024));
+      fs.mkdirSync(path.join(tempDir, 'xscalar-tiles-1'), { recursive: true });
+      fs.writeFileSync(path.join(tempDir, 'xscalar-tiles-1', 't.png'), Buffer.alloc(512));
+      fs.writeFileSync(path.join(tempDir, 'unrelated.tmp'), Buffer.alloc(256));
+
+      const before = measureDiskUsage({ userDataDir, tempDir });
+      expect(before.onnxModels.bytes).toBe(1024);
+      expect(before.temp.bytes).toBe(512);
+      expect(before.totalBytes).toBe(1536);
+
+      const cleaned = cleanupTempFiles({ userDataDir, tempDir });
+      expect(cleaned.freedBytes).toBe(512);
+      expect(cleaned.removedEntries).toBe(1);
+      expect(cleaned.usage.temp.bytes).toBe(0);
+      expect(fs.existsSync(path.join(tempDir, 'unrelated.tmp'))).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

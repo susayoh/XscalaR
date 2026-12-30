@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   clampEnsembleWeight,
   clampJpgQuality,
@@ -33,6 +33,7 @@ import {
 } from '../lib/models';
 import type { OnnxProvider } from '../lib/models';
 import type {
+  DiskUsageReport,
   EngineDetectionResult,
   EngineDownloadProgress,
   OnnxDownloadProgress,
@@ -42,6 +43,7 @@ import type {
 interface SettingsModalProps {
   settings: Settings;
   engineExists: boolean;
+  running?: boolean;
   downloadProgress: EngineDownloadProgress | null;
   downloading: boolean;
   onnxModels: OnnxModelStatus[];
@@ -78,6 +80,7 @@ const primaryBtnCls =
 export function SettingsModal({
   settings,
   engineExists,
+  running = false,
   downloadProgress,
   downloading,
   onnxModels,
@@ -104,6 +107,38 @@ export function SettingsModal({
   const [candidates, setCandidates] = useState<string[] | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [pendingCustom, setPendingCustom] = useState<{ srcPath: string; fileName: string; scale: 2 | 3 | 4; name: string } | null>(null);
+  const [diskUsage, setDiskUsage] = useState<DiskUsageReport | null>(null);
+  const [cleaningTemp, setCleaningTemp] = useState(false);
+  const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
+
+  const refreshDiskUsage = async () => {
+    const res = await window.xscalar?.getDiskUsage?.();
+    if (res) setDiskUsage(res);
+  };
+
+  useEffect(() => {
+    void refreshDiskUsage();
+  }, []);
+
+  const handleCleanupTemp = async () => {
+    const b = window.xscalar;
+    if (!b?.cleanupTempFiles) return;
+    setCleaningTemp(true);
+    setCleanupMsg(null);
+    try {
+      const res = await b.cleanupTempFiles();
+      setDiskUsage(res.usage);
+      setCleanupMsg(
+        res.removedEntries > 0
+          ? `Cleaned ${res.removedEntries} item${res.removedEntries === 1 ? '' : 's'} (freed ${formatBytes(res.freedBytes)}).`
+          : 'Temp directory is already clean.',
+      );
+    } catch (err) {
+      setCleanupMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaningTemp(false);
+    }
+  };
 
   const selectedSpec = resolveModel(settings.model, settings.customOnnxModels || []);
   const selectedEngine = engineForModel(settings.model, settings.customOnnxModels || []);
@@ -1094,6 +1129,70 @@ export function SettingsModal({
               />
               <span className="text-xs text-[#ECEAE4]">Skip files whose output already exists</span>
             </label>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.notifyOnComplete}
+                onChange={(e) => onSave({ ...settings, notifyOnComplete: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">Show desktop notification when batch finishes</span>
+            </label>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.autoOpenOutputOnComplete}
+                onChange={(e) => onSave({ ...settings, autoOpenOutputOnComplete: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5 rounded"
+              />
+              <span className="text-xs text-[#ECEAE4]">Auto-open output folder when batch finishes</span>
+            </label>
+          </section>
+
+          {/* Storage & Maintenance */}
+          <section className={sectionCard}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={sectionTitle}>Storage & Maintenance</span>
+              <span className="text-[10px] font-mono text-[#A6A29A]">
+                {diskUsage ? `Total: ${formatBytes(diskUsage.totalBytes)}` : 'Measuring…'}
+              </span>
+            </div>
+            {diskUsage && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+                {[
+                  { label: 'Engine', stat: diskUsage.engine },
+                  { label: 'ONNX Models', stat: diskUsage.onnxModels },
+                  { label: 'Face Models', stat: diskUsage.faceModels },
+                  { label: 'Pasted', stat: diskUsage.pasted },
+                  { label: 'Temp (xscalar-*)', stat: diskUsage.temp },
+                ].map((row) => (
+                  <div key={row.label} className="p-2 rounded border border-[#2A2824] bg-[#141311]">
+                    <div className="text-[9.5px] font-mono text-[#6E6A63] truncate">{row.label}</div>
+                    <div className="text-xs font-mono text-[#ECEAE4] mt-0.5">{formatBytes(row.stat.bytes)}</div>
+                    <div className="text-[9px] font-mono text-[#6E6A63]">{row.stat.fileCount} file{row.stat.fileCount === 1 ? '' : 's'}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button className={btnCls} onClick={() => void refreshDiskUsage()}>
+                Refresh sizes
+              </button>
+              <button
+                className={btnCls + ' hover:!border-[#D97757]/60'}
+                disabled={cleaningTemp || running || !diskUsage || diskUsage.temp.bytes === 0}
+                onClick={() => void handleCleanupTemp()}
+                title={running ? 'Wait for the current job to finish before cleaning temp files' : 'Remove leftover xscalar-* temp folders and tiles'}
+              >
+                {cleaningTemp ? 'Cleaning…' : 'Clean temp files'}
+              </button>
+              <button className={btnCls} onClick={() => void window.xscalar?.openUserData?.()}>
+                Open app data folder
+              </button>
+              {cleanupMsg && (
+                <span className="text-[10.5px] font-mono text-[#6B9E78]">{cleanupMsg}</span>
+              )}
+            </div>
           </section>
 
           {/* Appearance & Shortcuts */}

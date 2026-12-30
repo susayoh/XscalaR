@@ -1489,6 +1489,7 @@ export default function App() {
         <SettingsModal
           settings={settings}
           engineExists={engineExists}
+          running={running}
           downloadProgress={downloadProgress}
           downloading={downloading}
           onnxModels={onnxModels}
