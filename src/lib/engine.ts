@@ -330,7 +330,7 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
   {
     id: 'builtin-portrait',
     name: 'Portrait',
-    description: 'Natural skin & eyes with face restore, color match, and subtle grain.',
+    description: 'Natural skin, freckles & hair with PurePhoto, color match, and subtle grain (face restore off).',
     builtin: true,
     patch: {
       autoMode: false,
@@ -341,9 +341,10 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       model: '4xPurePhoto-RealPLSKR',
       onnxTileSize: ONNX_PRESETS.fast.tileSize,
       onnxOverlap: ONNX_PRESETS.fast.overlap,
-      faceRestore: true,
-      faceRestoreModel: 'gfpgan-1.4',
-      faceRestoreStrength: 0.6,
+      faceRestore: false,
+      faceRestoreModel: 'codeformer',
+      faceRestoreStrength: 0.35,
+      codeformerFidelity: 0.85,
       preDenoise: 0,
       preDeblock: false,
       preDeblur: 0,

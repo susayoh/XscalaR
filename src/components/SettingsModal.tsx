@@ -1248,9 +1248,12 @@ export function SettingsModal({
                     className="accent-[#D97757] w-3.5 h-3.5"
                   />
                   <span className="text-xs text-[#ECEAE4]">
-                    Restore faces after upscaling (works with NCNN & ONNX)
+                    Fix blurry or tiny low-res faces after upscaling (works with NCNN & ONNX)
                   </span>
                 </label>
+                <p className="text-[10.5px] text-amber-300/90 pl-6 -mt-1.5">
+                  Leave this off on sharp portraits — GFPGAN/CodeFormer replace skin texture and can erase freckles or moles.
+                </p>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div className="space-y-1">

@@ -102,6 +102,14 @@ describe('auto-mode', () => {
     expect(plan.faceRestoreModel).toBe('codeformer');
     expect(plan.primaryModel).not.toMatch(/dat2|UltraSharpV2$/i);
 
+    // Sharp/large portrait faces keep faceRestore OFF so freckles & real skin texture stay intact
+    const sharpPortrait = planAutoPipeline(
+      { ...profile, smallestFacePx: 220 },
+      ['realesrgan-x4plus'],
+      ['4xPurePhoto-RealPLSKR', '4x-UltraSharpV2_Lite'],
+    );
+    expect(sharpPortrait.faceRestore).toBe(false);
+
     // Falls back gracefully when NCNN models are missing
     const compPlan = planAutoPipeline(
       { ...profile, category: 'compressed', hasFaces: false, faceCount: 0 },

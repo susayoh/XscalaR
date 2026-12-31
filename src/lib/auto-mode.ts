@@ -290,32 +290,36 @@ export function planAutoPipeline(
   if (profile.category === 'portrait') {
     const primary = pickFirst(['4xPurePhoto-RealPLSKR', 'remacri-4x', 'realesrnet-x4plus'], '4xPurePhoto-RealPLSKR');
     const secondary = pickFirst(['4x-UltraSharpV2_Lite', 'ultramix-balanced-4x', 'realesrgan-x4plus'], primary);
+    // Only run face restoration on genuinely small/low-res faces; sharp faces lose freckles & pores with GFPGAN.
     const smallFace = profile.smallestFacePx > 0 && profile.smallestFacePx < 90;
     return {
       category: 'portrait',
       primaryModel: primary,
       secondaryModel: secondary,
       blendWeights: { flatDetailWeight: 0.12, edgeDetailWeight: 0.55, maxDelta: 36 },
-      faceRestore: true,
-      faceRestoreModel: smallFace ? 'codeformer' : 'gfpgan-1.4',
-      faceRestoreStrength: smallFace ? 0.65 : 0.52,
-      codeformerFidelity: 0.72,
-      reason: `${profile.faceCount} face${profile.faceCount === 1 ? '' : 's'} detected — keeping skin natural with PurePhoto base, sharpening hair/eyes on edges, + face restore.`,
+      faceRestore: smallFace,
+      faceRestoreModel: 'codeformer',
+      faceRestoreStrength: smallFace ? 0.38 : 0,
+      codeformerFidelity: 0.82,
+      reason: smallFace
+        ? `${profile.faceCount} small face${profile.faceCount === 1 ? '' : 's'} detected — PurePhoto base + gentle CodeFormer fix.`
+        : `${profile.faceCount} sharp face${profile.faceCount === 1 ? '' : 's'} detected — keeping real skin & freckles intact (face restore off).`,
     };
   }
 
   if (profile.category === 'compressed') {
     const primary = pickFirst(['4xNomos8kSC', '4xLSDIRplusC', '4xPurePhoto-RealPLSKR'], '4xPurePhoto-RealPLSKR');
     const secondary = pickFirst(['4xPurePhoto-RealPLSKR', 'remacri-4x', '4x-UltraSharpV2_Lite'], primary);
+    const needsFaceFix = profile.hasFaces && profile.smallestFacePx > 0 && profile.smallestFacePx < 100;
     return {
       category: 'compressed',
       primaryModel: primary,
       secondaryModel: secondary,
       blendWeights: { flatDetailWeight: 0.15, edgeDetailWeight: 0.52, maxDelta: 34 },
-      faceRestore: profile.hasFaces,
-      faceRestoreModel: 'gfpgan-1.4',
-      faceRestoreStrength: 0.55,
-      codeformerFidelity: 0.7,
+      faceRestore: needsFaceFix,
+      faceRestoreModel: 'codeformer',
+      faceRestoreStrength: needsFaceFix ? 0.4 : 0,
+      codeformerFidelity: 0.8,
       reason: 'Compression/noise detected — prioritizing artifact cleanup on smooth regions with controlled edge recovery.',
     };
   }

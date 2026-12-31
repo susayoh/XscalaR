@@ -105,7 +105,7 @@ describe('major updates', () => {
     expect(BUILTIN_RECIPES.length).toBeGreaterThanOrEqual(4);
     const portrait = BUILTIN_RECIPES.find((r) => r.name === 'Portrait');
     expect(portrait).toBeDefined();
-    expect(portrait!.patch.faceRestore).toBe(true);
+    expect(portrait!.patch.faceRestore).toBe(false);
     expect(portrait!.patch.postColorMatch).toBe(true);
 
     // Print 4x switches cleanly into Quality mode on BOTH NCNN and ONNX

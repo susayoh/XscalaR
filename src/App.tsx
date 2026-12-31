@@ -1960,7 +1960,7 @@ export default function App() {
           </div>
 
           <div>
-            <div className={labelCls}>Face & Eye Restore</div>
+            <div className={labelCls}>Face Fix (Blurry Only)</div>
             <label className="flex items-center gap-2 mt-1 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1968,8 +1968,11 @@ export default function App() {
                 onChange={(e) => updateCfg({ faceRestore: e.target.checked })}
                 className="accent-[#D97757] w-3.5 h-3.5"
               />
-              <span className="text-[11px] text-[#ECEAE4]">Protect / restore faces</span>
+              <span className="text-[11px] text-[#ECEAE4]">Fix blurry / tiny faces</span>
             </label>
+            <p className="text-[9.5px] text-[#8D887F] mt-1 leading-snug">
+              Leave off on sharp photos — can smooth away freckles, pores, and natural skin.
+            </p>
             {activeCfg.faceRestore && (
               <div className="mt-1.5 space-y-1.5">
                 <select
