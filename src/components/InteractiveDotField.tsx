@@ -44,6 +44,7 @@ export function InteractiveDotField() {
 
     const buildGrid = () => {
       const rect = parent.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       width = Math.max(1, Math.round(rect.width));
       height = Math.max(1, Math.round(rect.height));
       dpr = Math.min(2, window.devicePixelRatio || 1);

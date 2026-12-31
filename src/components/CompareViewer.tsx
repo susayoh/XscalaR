@@ -1504,7 +1504,7 @@ export function CompareViewer({
         } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-none' : beforeSrc ? 'cursor-grab' : ''}`}
       >
         {/* Viewport-sized canvas: never creates 65MP DOM/GPU layers, zero black boxes, razor-sharp at every zoom */}
-        {!beforeSrc && <InteractiveDotField />}
+        {!hasTransparency && <InteractiveDotField />}
         <canvas ref={mainCanvasRef} className="absolute inset-0 w-full h-full block pointer-events-none" />
 
         {!beforeSrc && (
