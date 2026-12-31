@@ -209,6 +209,131 @@ export const ONNX_MODELS: readonly ModelSpec[] = [
 
 export const BUILTIN_MODELS: readonly ModelSpec[] = [...NCNN_MODELS, ...ONNX_MODELS];
 
+export type ModelGuideCategory = 'photo' | 'compressed' | 'anime' | 'heavy';
+export type ModelGuideSpeed = 'fast' | 'balanced' | 'slow';
+
+export interface ModelGuideEntry {
+  modelId: string;
+  category: ModelGuideCategory;
+  bestFor: string;
+  summary: string;
+  watchOut?: string;
+  speed: ModelGuideSpeed;
+  recommended?: boolean;
+}
+
+export const MODEL_GUIDE: readonly ModelGuideEntry[] = [
+  {
+    modelId: '4xPurePhoto-RealPLSKR',
+    category: 'photo',
+    bestFor: 'Portraits & everyday photos',
+    summary: 'Best all-round ONNX pick. Natural skin, hair, and fabric without harsh halos.',
+    speed: 'fast',
+    recommended: true,
+  },
+  {
+    modelId: '4x-UltraSharpV2_Lite',
+    category: 'photo',
+    bestFor: 'Crisp detail & textures',
+    summary: 'Fast sharp variant of UltraSharpV2 — great for architecture, nature, and product shots.',
+    watchOut: 'Non-commercial license (NC).',
+    speed: 'fast',
+    recommended: true,
+  },
+  {
+    modelId: 'realesrgan-x4plus',
+    category: 'photo',
+    bestFor: 'General photos (NCNN)',
+    summary: 'Reliable classic upscaler with strong texture recovery and broad hardware support.',
+    speed: 'fast',
+    recommended: true,
+  },
+  {
+    modelId: 'remacri-4x',
+    category: 'photo',
+    bestFor: 'Natural crisp photography',
+    summary: 'Balances sharpness and realism well without looking overly synthetic.',
+    watchOut: 'Non-commercial license (NC).',
+    speed: 'balanced',
+  },
+  {
+    modelId: 'ultramix-balanced-4x',
+    category: 'photo',
+    bestFor: 'Balanced photo & web graphics',
+    summary: 'Middle ground between smooth natural detail and extra edge punch.',
+    watchOut: 'Non-commercial license (NC).',
+    speed: 'balanced',
+  },
+  {
+    modelId: 'high-fidelity-4x',
+    category: 'photo',
+    bestFor: 'Soft textures & paintings',
+    summary: 'Keeps smooth gradients, skin, and painted strokes cleaner with less artificial sharpening.',
+    watchOut: 'Non-commercial license (NC).',
+    speed: 'balanced',
+  },
+  {
+    modelId: 'ultrasharp-4x',
+    category: 'photo',
+    bestFor: 'Maximum NCNN sharpness',
+    summary: 'Pushes crisp edges very hard — useful for soft scans or distant subjects.',
+    watchOut: 'Can over-sharpen skin or introduce ringing. Non-commercial (NC).',
+    speed: 'balanced',
+  },
+  {
+    modelId: 'realesrnet-x4plus',
+    category: 'photo',
+    bestFor: 'Faithful, minimal hallucination',
+    summary: 'Stays closer to the original pixels with smoother, less invented texture.',
+    watchOut: 'Looks softer than Real-ESRGAN x4+.',
+    speed: 'fast',
+  },
+  {
+    modelId: '4xNomos8kSC',
+    category: 'compressed',
+    bestFor: 'Old JPEGs & slight blur',
+    summary: 'Cleans compression artifacts and mild blur on saved web photos and old camera shots.',
+    speed: 'fast',
+    recommended: true,
+  },
+  {
+    modelId: '4xLSDIRplusC',
+    category: 'compressed',
+    bestFor: 'Heavily compressed photos',
+    summary: 'Stronger restoration model built for blocky social-media or messaging-app images.',
+    speed: 'balanced',
+  },
+  {
+    modelId: 'realesrgan-x4plus-anime',
+    category: 'anime',
+    bestFor: 'Anime, line art & cartoons',
+    summary: 'Keeps flat colors clean and ink lines razor-sharp without noisy photo textures.',
+    watchOut: 'Avoid on real-life photos (makes skin look painted).',
+    speed: 'fast',
+    recommended: true,
+  },
+  {
+    modelId: '4x-UltraSharpV2',
+    category: 'heavy',
+    bestFor: 'Best possible detail (slow)',
+    summary: 'Transformer model that recovers extraordinary fine detail on clean, important photos.',
+    watchOut: 'Very slow on 4 GB GPUs (~2.5 min per 256×256 tile). Non-commercial (NC).',
+    speed: 'slow',
+  },
+  {
+    modelId: '4xNomos2_hq_dat2',
+    category: 'heavy',
+    bestFor: 'Clean HQ studio photography',
+    summary: 'High-fidelity transformer model meant for already-clean, sharp source images.',
+    watchOut: 'Very slow on 4 GB GPUs (~2.5 min per 256×256 tile).',
+    speed: 'slow',
+  },
+] as const;
+
+export function getModelGuideEntry(modelId: string): ModelGuideEntry | undefined {
+  return MODEL_GUIDE.find((e) => e.modelId === modelId);
+}
+
 export function listAllModels(customModels: ModelSpec[] = []): ModelSpec[] {
   return [...BUILTIN_MODELS, ...customModels];
 }

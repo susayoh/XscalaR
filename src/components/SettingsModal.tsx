@@ -73,6 +73,7 @@ interface SettingsModalProps {
   faceDownload: OnnxDownloadProgress | null;
   onSave: (next: Settings) => void;
   onClose: () => void;
+  onOpenModelGuide?: () => void;
   onPickExe: () => void;
   onDetectEngine: () => Promise<EngineDetectionResult | null>;
   onDownloadEngine: () => void;
@@ -117,6 +118,7 @@ export function SettingsModal({
   faceDownload,
   onSave,
   onClose,
+  onOpenModelGuide,
   onPickExe,
   onDetectEngine,
   onDownloadEngine,
@@ -508,7 +510,18 @@ export function SettingsModal({
             {tab === 'engines' && (
               <>
                 <section className={sectionCard}>
-                  <span className={sectionTitle}>Default Model</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={sectionTitle}>Default Model</span>
+                    {onOpenModelGuide && (
+                      <button
+                        type="button"
+                        onClick={onOpenModelGuide}
+                        className="text-[10.5px] font-mono text-[#D97757] hover:text-[#E88D6E] cursor-pointer"
+                      >
+                        Open Model Guide →
+                      </button>
+                    )}
+                  </div>
                   <select
                     className={fieldCls}
                     value={settings.model}

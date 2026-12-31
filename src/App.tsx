@@ -35,6 +35,7 @@ import {
 import type { FaceRestoreModelId } from './lib/face-restore';
 import {
   engineForModel,
+  getModelGuideEntry,
   NCNN_MODELS,
   ONNX_MODELS,
   ONNX_OVERLAP_OPTIONS,
@@ -46,6 +47,7 @@ import type { OnnxProvider } from './lib/models';
 import type { EngineDownloadProgress, JobStatusEvent, OnnxDownloadProgress, OnnxModelStatus, WatchFolderStatus } from './vite-env';
 import { CompareViewer } from './components/CompareViewer';
 import { CropPreviewModal } from './components/CropPreviewModal';
+import { ModelGuideModal } from './components/ModelGuideModal';
 import { QueueSidebar } from './components/QueueSidebar';
 import type { QueueItem } from './components/QueueSidebar';
 import { SettingsModal } from './components/SettingsModal';
@@ -71,6 +73,7 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelGuideOpen, setModelGuideOpen] = useState(false);
   const [cropPreviewOpen, setCropPreviewOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);
   const [engineExists, setEngineExists] = useState(false);
@@ -770,7 +773,8 @@ export default function App() {
           setZenMode((z) => !z);
         }
       } else if (e.key === 'Escape') {
-        if (settingsOpen) setSettingsOpen(false);
+        if (modelGuideOpen) setModelGuideOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
         else if (zenMode) setZenMode(false);
         else if (running) void bridge()?.cancelQueue();
       }
@@ -786,7 +790,7 @@ export default function App() {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('paste', onPaste);
     };
-  }, [addPaths, cropPreviewOpen, runAll, running, settingsOpen, zenMode]);
+  }, [addPaths, cropPreviewOpen, modelGuideOpen, runAll, running, settingsOpen, zenMode]);
 
   const sel = useMemo(() => items.find((i) => i.id === selected) || items[0] || null, [items, selected]);
   const completedCount = items.filter((i) => i.status === 'done' || i.status === 'skipped').length;
@@ -1365,11 +1369,21 @@ export default function App() {
           </div>
 
           <div className={`studio-card rounded-lg p-2.5 ${activeCfg.autoMode ? 'opacity-50' : ''}`}>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className={labelCls}>Model</div>
-              {activeCfg.autoMode && (
-                <span className="text-[9.5px] font-mono text-[#D4A853]">Auto picks 2</span>
-              )}
+              <div className="flex items-center gap-1.5">
+                {activeCfg.autoMode && (
+                  <span className="text-[9.5px] font-mono text-[#D4A853]">Auto picks 2</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setModelGuideOpen(true)}
+                  className="text-[9.5px] font-mono text-[#A6A29A] hover:text-[#D97757] cursor-pointer"
+                  title="Open plain-English Model Guide"
+                >
+                  Guide
+                </button>
+              </div>
             </div>
             <select
               className={fieldCls + ' mt-1'}
@@ -1399,6 +1413,14 @@ export default function App() {
                 })}
               </optgroup>
             </select>
+            {(() => {
+              const g = getModelGuideEntry(activeCfg.model);
+              return g ? (
+                <div className="mt-1 text-[9.5px] text-[#8D887F] leading-snug">
+                  <span className="text-[#D4A853] font-medium">Best for:</span> {g.bestFor}
+                </div>
+              ) : null;
+            })()}
             {activeModelSpec?.slowWarning && (
               <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
                 ⚠ {activeModelSpec.slowWarning}
@@ -2003,9 +2025,28 @@ export default function App() {
         />
       )}
 
+      {modelGuideOpen && (
+        <ModelGuideModal
+          activeModelId={activeCfg.model}
+          autoMode={activeCfg.autoMode}
+          installedNcnnIds={installedNcnnIds}
+          onnxModels={onnxModels}
+          onSelectModel={(modelId) => {
+            updateCfg({ model: modelId, autoMode: false });
+            showNotice(`Selected model: ${resolveModel(modelId)?.displayName || modelId}`);
+          }}
+          onEnableAutoMode={() => {
+            updateCfg(getUpscaleModePatch('auto'));
+            showNotice('Auto Mode enabled.');
+          }}
+          onClose={() => setModelGuideOpen(false)}
+        />
+      )}
+
       {settingsOpen && (
         <SettingsModal
           settings={settings}
+          onOpenModelGuide={() => setModelGuideOpen(true)}
           engineExists={engineExists}
           running={running}
           watchStatus={watchStatus}

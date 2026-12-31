@@ -5,6 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { measureDiskUsage } from '../electron/maintenance';
 import { clearThumbCache, getThumbCacheDir, thumbCacheKey } from '../electron/thumb-cache';
 import {
+  BUILTIN_MODELS,
+  getModelGuideEntry,
+  MODEL_GUIDE,
+} from '../src/lib/models';
+import {
   BUILTIN_RECIPES,
   createCustomRecipe,
   DEFAULT_SETTINGS,
@@ -158,6 +163,18 @@ describe('major updates', () => {
     } finally {
       fs.rmSync(tmpUser, { recursive: true, force: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('covers every built-in model in MODEL_GUIDE with no stale IDs', () => {
+    const builtinIds = BUILTIN_MODELS.map((m) => m.id).sort();
+    const guideIds = MODEL_GUIDE.map((e) => e.modelId).sort();
+    expect(guideIds).toEqual(builtinIds);
+    for (const m of BUILTIN_MODELS) {
+      const entry = getModelGuideEntry(m.id);
+      expect(entry).toBeDefined();
+      expect(entry!.bestFor.length).toBeGreaterThan(3);
+      expect(entry!.summary.length).toBeGreaterThan(10);
     }
   });
 });
