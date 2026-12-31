@@ -7,7 +7,10 @@ import {
   detectUpscaleMode,
   effectiveModelLabel,
   effectiveScale,
+  estimateJobDuration,
+  estimateQueueDuration,
   formatBytes,
+  formatDuration,
   formatOutputName,
   getUpscaleModePatch,
   hasJobConfigOverride,
@@ -36,7 +39,7 @@ import {
   resolveModel,
 } from './lib/models';
 import type { OnnxProvider } from './lib/models';
-import type { EngineDownloadProgress, OnnxDownloadProgress, OnnxModelStatus, WatchFolderStatus } from './vite-env';
+import type { EngineDownloadProgress, JobStatusEvent, OnnxDownloadProgress, OnnxModelStatus, WatchFolderStatus } from './vite-env';
 import { CompareViewer } from './components/CompareViewer';
 import { CropPreviewModal } from './components/CropPreviewModal';
 import { QueueSidebar } from './components/QueueSidebar';
@@ -250,39 +253,71 @@ export default function App() {
       }
     });
 
+    let pendingLogs: string[] = [];
+    let logFlushTimer: number | null = null;
+    const flushLogs = () => {
+      logFlushTimer = null;
+      if (!pendingLogs.length) return;
+      const batch = pendingLogs;
+      pendingLogs = [];
+      setLog((l) => [...l, ...batch].slice(-300));
+    };
     const offLog = b.onLog((line) => {
       if (!line) return;
-      setLog((l) => [...l.slice(-300), line]);
+      pendingLogs.push(line);
+      if (logFlushTimer === null) {
+        logFlushTimer = window.setTimeout(flushLogs, 150);
+      }
     });
 
-    const offJobStatus = b.onJobStatus((s) => {
+    const pendingStatusById = new Map<string, JobStatusEvent>();
+    let statusFlushTimer: number | null = null;
+    const flushStatuses = () => {
+      statusFlushTimer = null;
+      if (pendingStatusById.size === 0) return;
+      const updates = new Map(pendingStatusById);
+      pendingStatusById.clear();
       setItems((prev) =>
-        prev.map((it) =>
-          it.id === s.id
-            ? {
-                ...it,
-                status: s.status,
-                error: s.error,
-                progress: s.progress ?? (s.status === 'done' || s.status === 'skipped' ? 100 : undefined),
-                etaSeconds:
-                  s.status === 'running'
-                    ? (s.etaSeconds ?? it.etaSeconds)
-                    : undefined,
-                elapsedMs: s.elapsedMs ?? it.elapsedMs,
-                outStat: s.outputStat || it.outStat,
-                resumeDir: s.status === 'done' || s.status === 'skipped' ? undefined : (s.resumeDir ?? it.resumeDir),
-                failedTileIndex: s.status === 'done' || s.status === 'skipped' ? undefined : (s.failedTileIndex ?? it.failedTileIndex),
-                flaggedTiles: s.flaggedTiles ?? it.flaggedTiles,
-                rerunTiles: s.rerunTiles ?? it.rerunTiles,
-                usedTileSize: s.usedTileSize ?? it.usedTileSize,
-                engine: s.engine ?? it.engine,
-                provider: s.provider ?? it.provider,
-                qualityScore: s.qualityScore ?? it.qualityScore,
-                autoSummary: s.autoSummary ?? it.autoSummary,
-              }
-            : it,
-        ),
+        prev.map((it) => {
+          const s = updates.get(it.id);
+          if (!s) return it;
+          return {
+            ...it,
+            status: s.status,
+            error: s.error,
+            progress: s.progress ?? (s.status === 'done' || s.status === 'skipped' ? 100 : undefined),
+            etaSeconds:
+              s.status === 'running'
+                ? (s.etaSeconds ?? it.etaSeconds)
+                : undefined,
+            elapsedMs: s.elapsedMs ?? it.elapsedMs,
+            outStat: s.outputStat || it.outStat,
+            resumeDir: s.status === 'done' || s.status === 'skipped' ? undefined : (s.resumeDir ?? it.resumeDir),
+            failedTileIndex: s.status === 'done' || s.status === 'skipped' ? undefined : (s.failedTileIndex ?? it.failedTileIndex),
+            flaggedTiles: s.flaggedTiles ?? it.flaggedTiles,
+            rerunTiles: s.rerunTiles ?? it.rerunTiles,
+            usedTileSize: s.usedTileSize ?? it.usedTileSize,
+            engine: s.engine ?? it.engine,
+            provider: s.provider ?? it.provider,
+            qualityScore: s.qualityScore ?? it.qualityScore,
+            autoSummary: s.autoSummary ?? it.autoSummary,
+          };
+        }),
       );
+    };
+
+    const offJobStatus = b.onJobStatus((s) => {
+      pendingStatusById.set(s.id, s);
+      // Flush immediately on status transitions; throttle frequent running progress ticks
+      if (s.status !== 'running') {
+        if (statusFlushTimer !== null) {
+          window.clearTimeout(statusFlushTimer);
+          statusFlushTimer = null;
+        }
+        flushStatuses();
+      } else if (statusFlushTimer === null) {
+        statusFlushTimer = window.setTimeout(flushStatuses, 120);
+      }
       if (s.status === 'done' || s.status === 'skipped') {
         const it = itemsRef.current.find((x) => x.id === s.id);
         if (it) {
@@ -306,6 +341,7 @@ export default function App() {
         const completed = latest.filter((i) => i.status === 'done').length;
         const skipped = latest.filter((i) => i.status === 'skipped').length;
         const failed = latest.filter((i) => i.status === 'error').length;
+        const sampleDone = latest.find((i) => i.status === 'done');
         const entry: HistoryEntry = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           at: new Date().toISOString(),
@@ -314,6 +350,8 @@ export default function App() {
           skipped,
           failed,
           model: runMeta.model,
+          engine: sampleDone?.engine,
+          provider: sampleDone?.provider,
           scale: runMeta.scale,
           format: runMeta.format,
           nameTemplate: runMeta.nameTemplate,
@@ -323,6 +361,7 @@ export default function App() {
             status: i.status,
             inStat: i.inStat,
             outStat: i.outStat,
+            elapsedMs: i.elapsedMs,
           })),
         };
         void b.addHistory(entry).then(setHistory);
@@ -390,6 +429,8 @@ export default function App() {
       : () => {};
 
     return () => {
+      if (logFlushTimer !== null) window.clearTimeout(logFlushTimer);
+      if (statusFlushTimer !== null) window.clearTimeout(statusFlushTimer);
       offLog();
       offJobStatus();
       offSettingsUpdated();
@@ -825,6 +866,29 @@ export default function App() {
 
   const finalScale = effectiveScale(activeCfg);
   const scaleLabel = activeCfg.postDownscale ? '4x→2x' : `${activeCfg.scale}x`;
+  const queuedItems = useMemo(
+    () => items.filter((it) => it.status === 'queued' || it.status === 'error' || it.status === 'cancelled'),
+    [items],
+  );
+  const preRunQueueEta = useMemo(
+    () =>
+      estimateQueueDuration(queuedItems, settings, {
+        customOnnxModels: settings.customOnnxModels || [],
+        history,
+      }),
+    [queuedItems, settings, history],
+  );
+  const preRunSelectedEta = useMemo(
+    () =>
+      sel
+        ? estimateJobDuration(sel.inStat, resolveJobSettings(settings, sel), {
+            customOnnxModels: settings.customOnnxModels || [],
+            history,
+          })
+        : null,
+    [sel, settings, history],
+  );
+  const shownEta = isItemScope && preRunSelectedEta ? preRunSelectedEta : preRunQueueEta;
   const previewFilename = sel
     ? basename(computeJobOutputPath(sel.input, settings, sel))
     : formatOutputName('image', activeCfg.nameTemplate, {
@@ -885,8 +949,11 @@ export default function App() {
 
         <div className="flex-1" />
 
-        <span className="text-[11px] font-mono text-[#A6A29A] mr-1">
+        <span className="text-[11px] font-mono text-[#A6A29A] mr-1 whitespace-nowrap">
           {items.length > 0 ? `${completedCount}/${items.length} done` : ''}
+          {!running && preRunQueueEta && queuedItems.length > 0
+            ? `${items.length > 0 ? ' · ' : ''}Est. ${preRunQueueEta.label}`
+            : ''}
         </span>
         <button className={btn} onClick={() => void bridge()?.pickFiles().then((p) => p && addPaths(p))}>
           Open images
@@ -1173,22 +1240,97 @@ export default function App() {
                 ? 'Custom advanced settings active. Pick Fast, Quality, or Auto above to simplify.'
                 : UPSCALE_MODE_INFO[activeMode].summary}
             </p>
-            {activeMode !== 'auto' && activeModelSpec && (
-              <div className="text-[9.5px] font-mono text-[#6E6A63] truncate" title={activeModelSpec.displayName}>
-                Model: {activeModelSpec.displayName}
+            {shownEta && (
+              <div
+                className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-[#1A1917] border border-[#2A2824]"
+                title={`Range: ~${formatDuration(shownEta.lowSeconds)}–${formatDuration(shownEta.highSeconds)}${shownEta.tiles > 0 ? ` · ${shownEta.tiles} tiles` : ''} · ${shownEta.basis === 'calibrated' ? `calibrated from ${shownEta.sampleCount} recent run(s)` : 'heuristic estimate (improves after first run)'}`}
+              >
+                <span className="text-[10px] font-mono text-[#A6A29A]">
+                  {isItemScope ? 'Est. image' : `Est. (${queuedItems.length})`}
+                </span>
+                <span className="text-[10.5px] font-mono text-[#ECEAE4] font-medium">
+                  {shownEta.label}
+                  <span className="ml-1 text-[9px] font-normal text-[#6E6A63]">
+                    {shownEta.basis === 'calibrated' ? 'cal.' : 'est.'}
+                  </span>
+                </span>
               </div>
             )}
-            {activeMode !== 'auto' &&
-              activeEngine === 'ncnn' &&
-              installedNcnnIds !== null &&
-              !installedNcnnIds.includes(activeCfg.model) && (
-                <button
-                  onClick={() => setAdvancedOpen(true)}
-                  className="text-left w-full px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug cursor-pointer"
-                >
-                  ⚠ Model missing — open Advanced to pick an installed model.
-                </button>
+          </div>
+
+          <div className={activeCfg.autoMode ? 'opacity-50' : ''}>
+            <div className="flex items-center justify-between">
+              <div className={labelCls}>Model</div>
+              {activeCfg.autoMode && (
+                <span className="text-[9.5px] font-mono text-[#D4A853]">Auto picks 2</span>
               )}
+            </div>
+            <select
+              className={fieldCls + ' mt-1'}
+              value={activeCfg.model}
+              onChange={(e) => updateCfg({ model: e.target.value })}
+            >
+              <optgroup label="ONNX (DirectML / CPU)">
+                {ONNX_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [ONNX] {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
+                  </option>
+                ))}
+                {(settings.customOnnxModels || []).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [ONNX Custom] {m.displayName}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="NCNN / Vulkan">
+                {visibleNcnnModels.map((m) => {
+                  const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
+                  return (
+                    <option key={m.id} value={m.id} disabled={missing}>
+                      [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
+                    </option>
+                  );
+                })}
+              </optgroup>
+            </select>
+            {activeModelSpec?.slowWarning && (
+              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
+                ⚠ {activeModelSpec.slowWarning}
+              </div>
+            )}
+            {activeEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(activeCfg.model) && (
+              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
+                ⚠ Model files missing from engine models/ folder. Pick an installed model.
+              </div>
+            )}
+            {activeEngine === 'onnx' && activeModelSpec && !activeOnnxStatus?.downloaded && (
+              <div className="mt-1.5 space-y-1">
+                {onnxDownload?.modelId === activeModelSpec.id &&
+                (onnxDownload.stage === 'downloading' || onnxDownload.stage === 'verifying') ? (
+                  <>
+                    <div className="flex justify-between text-[9px] font-mono text-[#A6A29A]">
+                      <span>{onnxDownload.stage === 'verifying' ? 'Verifying…' : `${onnxDownload.percent}%`}</span>
+                      <button
+                        onClick={() => void bridge()?.cancelOnnxDownload?.()}
+                        className="text-amber-300 hover:underline cursor-pointer"
+                      >
+                        cancel
+                      </button>
+                    </div>
+                    <div className="h-1 rounded-full bg-[#141311] overflow-hidden">
+                      <div className="h-full bg-[#D97757]" style={{ width: `${Math.max(4, onnxDownload.percent)}%` }} />
+                    </div>
+                  </>
+                ) : (
+                  <button
+                    className={btn + ' w-full justify-center !py-1 !text-[10px]'}
+                    onClick={() => void bridge()?.downloadOnnxModel?.(activeModelSpec.id).then((r) => setOnnxModels(r.models))}
+                  >
+                    Download ({formatBytes(activeModelSpec.expectedBytes)})
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -1345,84 +1487,6 @@ export default function App() {
                   </button>
                 </div>
               </>
-            )}
-          </div>
-
-          <div>
-            <div className={labelCls}>Model</div>
-            <select
-              className={fieldCls + ' mt-1'}
-              value={activeCfg.model}
-              onChange={(e) => updateCfg({ model: e.target.value })}
-            >
-              <optgroup label="ONNX (DirectML / CPU)">
-                {ONNX_MODELS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    [ONNX] {m.displayName}{m.nonCommercial ? ' (NC)' : ''}
-                  </option>
-                ))}
-                {(settings.customOnnxModels || []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    [ONNX Custom] {m.displayName}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="NCNN / Vulkan">
-                {visibleNcnnModels.map((m) => {
-                  const missing = installedNcnnIds !== null && !installedNcnnIds.includes(m.id);
-                  return (
-                    <option key={m.id} value={m.id} disabled={missing}>
-                      [NCNN] {m.displayName}{missing ? ' (not installed)' : ''}
-                    </option>
-                  );
-                })}
-              </optgroup>
-            </select>
-            {activeModelSpec && (
-              <div className="text-[10px] text-[#6E6A63] mt-1 leading-snug">
-                {activeModelSpec.architecture} ·{' '}
-                <span className={activeModelSpec.nonCommercial ? 'text-amber-300' : 'text-[#A6A29A]'}>
-                  {activeModelSpec.license}
-                </span>
-              </div>
-            )}
-            {activeModelSpec?.slowWarning && (
-              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
-                ⚠ {activeModelSpec.slowWarning}
-              </div>
-            )}
-            {activeEngine === 'ncnn' && installedNcnnIds !== null && !installedNcnnIds.includes(activeCfg.model) && (
-              <div className="mt-1 px-2 py-1 rounded bg-amber-400/10 border border-amber-400/35 text-[9.5px] font-mono text-amber-300 leading-snug">
-                ⚠ Model files missing from engine models/ folder. Pick an installed model.
-              </div>
-            )}
-            {activeEngine === 'onnx' && activeModelSpec && !activeOnnxStatus?.downloaded && (
-              <div className="mt-1.5 space-y-1">
-                {onnxDownload?.modelId === activeModelSpec.id &&
-                (onnxDownload.stage === 'downloading' || onnxDownload.stage === 'verifying') ? (
-                  <>
-                    <div className="flex justify-between text-[9px] font-mono text-[#A6A29A]">
-                      <span>{onnxDownload.stage === 'verifying' ? 'Verifying…' : `${onnxDownload.percent}%`}</span>
-                      <button
-                        onClick={() => void bridge()?.cancelOnnxDownload?.()}
-                        className="text-amber-300 hover:underline cursor-pointer"
-                      >
-                        cancel
-                      </button>
-                    </div>
-                    <div className="h-1 rounded-full bg-[#141311] overflow-hidden">
-                      <div className="h-full bg-[#D97757]" style={{ width: `${Math.max(4, onnxDownload.percent)}%` }} />
-                    </div>
-                  </>
-                ) : (
-                  <button
-                    className={btn + ' w-full justify-center !py-1 !text-[10px]'}
-                    onClick={() => void bridge()?.downloadOnnxModel?.(activeModelSpec.id).then((r) => setOnnxModels(r.models))}
-                  >
-                    Download ({formatBytes(activeModelSpec.expectedBytes)})
-                  </button>
-                )}
-              </div>
             )}
           </div>
           </div>

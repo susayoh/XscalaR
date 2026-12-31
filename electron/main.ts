@@ -254,6 +254,8 @@ function refreshTrayMenu() {
   tray.setContextMenu(Menu.buildFromTemplate(template));
 }
 
+let lastTrayMenuKey = '';
+
 function updateBackgroundProgress(state: HudProgressState | null) {
   lastHudState = state;
   if (!state || !state.running) {
@@ -262,7 +264,11 @@ function updateBackgroundProgress(state: HudProgressState | null) {
       win.setTitle('XscalaR');
     }
     miniHud.hide();
-    refreshTrayMenu();
+    const idleKey = `0:0:${watchService.getStatus().active ? 1 : 0}:${watchService.getStatus().paused ? 1 : 0}`;
+    if (idleKey !== lastTrayMenuKey) {
+      lastTrayMenuKey = idleKey;
+      refreshTrayMenu();
+    }
     return;
   }
 
@@ -279,7 +285,17 @@ function updateBackgroundProgress(state: HudProgressState | null) {
     win.setTitle(`${pausedPrefix}${Math.round(state.jobPercent)}%${countPart}${etaPart} · ${state.fileName} — XscalaR`);
   }
   miniHud.update(state, hudEnabledCache && isMainWindowInBackground());
-  refreshTrayMenu();
+  const ws = watchService.getStatus();
+  const menuKey = `1:${state.paused ? 1 : 0}:${ws.active ? 1 : 0}:${ws.paused ? 1 : 0}`;
+  if (menuKey !== lastTrayMenuKey) {
+    lastTrayMenuKey = menuKey;
+    refreshTrayMenu();
+  } else if (tray) {
+    // Lightweight tooltip update without rebuilding the Win32 context menu
+    tray.setToolTip(
+      `XscalaR — ${state.paused ? 'Paused · ' : ''}${Math.round(state.overallPercent)}% (${state.jobIndex}/${state.totalJobs})${!state.paused && state.etaSeconds != null ? ` · ETA ${formatDuration(state.etaSeconds)}` : ''}`,
+    );
+  }
 }
 
 function syncSystemTray() {
@@ -623,7 +639,10 @@ async function executeModelTarget(
     let rerunTiles: number[] = [];
     let runGpu: string | null = lastDetectedGpu;
 
-    if ((modelSettings.overlappedTiling || modelSettings.qualityMode) && !nativeImage.createFromPath(job.input).isEmpty()) {
+    const inputHeader = statImage(job.input);
+    const hasInputDims = Boolean(inputHeader.width && inputHeader.height);
+
+    if ((modelSettings.overlappedTiling || modelSettings.qualityMode) && hasInputDims) {
       const result = await upscaleWithOverlappedTiles(
         job.input,
         tempEngineOutput,
@@ -649,8 +668,10 @@ async function executeModelTarget(
       }
     } else {
       const inputStats = getImagePixelStats(job.input);
-      const srcSize = nativeImage.createFromPath(job.input).getSize();
-      const expected = srcSize.width > 0 ? { width: srcSize.width * engineScale, height: srcSize.height * engineScale } : undefined;
+      const expected =
+        inputHeader.width && inputHeader.height
+          ? { width: inputHeader.width * engineScale, height: inputHeader.height * engineScale }
+          : undefined;
       const res = await runEngineWithRetry(
         job.input,
         tempEngineOutput,
@@ -675,10 +696,9 @@ async function executeModelTarget(
     }
 
     if (useTemp) {
-      const srcImgSize = nativeImage.createFromPath(job.input).getSize();
       const targetSize =
-        srcImgSize.width > 0 && srcImgSize.height > 0
-          ? computeTargetOutputSize(srcImgSize.width, srcImgSize.height, desiredScale)
+        inputHeader.width && inputHeader.height
+          ? computeTargetOutputSize(inputHeader.width, inputHeader.height, desiredScale)
           : undefined;
       const notes: string[] = [];
       if (needsScaleResize || (modelSettings.postDownscale && !alreadyDownscaled)) {

@@ -47,6 +47,8 @@ import {
   effectiveModelLabel,
   effectiveScale,
   estimateEtaSeconds,
+  estimateJobDuration,
+  estimateQueueDuration,
   featherAlpha,
   formatDuration,
   formatOutputName,
@@ -674,5 +676,45 @@ describe('engine', () => {
     // All mode patch keys survive pickJobConfigOverride for per-image overrides
     const patch = getUpscaleModePatch('quality');
     expect(pickJobConfigOverride(patch)).toEqual(patch);
+  });
+
+  it('estimates pre-run duration across modes, models, and history calibration', () => {
+    const stat = { width: 1752, height: 2336, bytes: 1_500_000 };
+    const fastNcnn = { ...DEFAULT_SETTINGS, model: 'realesrgan-x4plus' };
+    const qualNcnn = { ...fastNcnn, ...getUpscaleModePatch('quality') };
+    const estFast = estimateJobDuration(stat, fastNcnn);
+    const estQual = estimateJobDuration(stat, qualNcnn);
+    expect(estFast.seconds).toBeGreaterThan(10);
+    expect(estFast.tiles).toBeGreaterThan(20);
+    expect(estQual.seconds).toBeGreaterThan(estFast.seconds * 2.5);
+    expect(estFast.lowSeconds).toBeLessThan(estFast.seconds);
+    expect(estFast.highSeconds).toBeGreaterThan(estFast.seconds);
+    expect(estFast.basis).toBe('estimated');
+
+    // DAT2 transformer ONNX model estimates much slower than RealPLKSR
+    const estPlksr = estimateJobDuration(stat, { ...DEFAULT_SETTINGS, model: '4xPurePhoto-RealPLSKR' });
+    const estDat2 = estimateJobDuration(stat, { ...DEFAULT_SETTINGS, model: '4x-UltraSharpV2' });
+    expect(estDat2.seconds).toBeGreaterThan(estPlksr.seconds * 3);
+
+    // Calibrates using recent completed history items with elapsedMs
+    const hist = [
+      {
+        at: new Date().toISOString(),
+        count: 1,
+        model: 'realesrgan-x4plus',
+        engine: 'ncnn' as const,
+        scale: 4 as const,
+        items: [{ input: 'a.jpg', output: 'b.png', status: 'done' as const, inStat: stat, elapsedMs: 120_000 }],
+      },
+    ];
+    const estCal = estimateJobDuration(stat, fastNcnn, { history: hist });
+    expect(estCal.basis).toBe('calibrated');
+    expect(estCal.sampleCount).toBe(1);
+    expect(estCal.seconds).toBeGreaterThan(estFast.seconds);
+
+    // Queue estimate sums all jobs and returns null on empty queue
+    expect(estimateQueueDuration([], fastNcnn)).toBeNull();
+    const qEst = estimateQueueDuration([{ inStat: stat }, { inStat: stat }], fastNcnn);
+    expect(qEst!.seconds).toBe(estFast.seconds * 2);
   });
 });

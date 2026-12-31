@@ -191,6 +191,8 @@ export function QueueSidebar({
                       <img
                         src={it.thumb}
                         draggable={false}
+                        decoding="async"
+                        loading="lazy"
                         className={`${compact ? 'w-9 h-9' : 'w-11 h-11'} object-cover rounded shrink-0 border border-[#312F2B]`}
                       />
                     ) : (

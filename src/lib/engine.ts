@@ -1,6 +1,6 @@
 import type { QualityScorecard } from './auto-mode';
 import type { FaceRestoreModelId } from './face-restore';
-import { ONNX_PRESETS } from './models';
+import { engineForModel, ONNX_PRESETS, resolveModel } from './models';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
 export const MODELS = ['realesrgan-x4plus', 'ultramix-balanced-4x', 'high-fidelity-4x', 'remacri-4x', 'ultrasharp-4x', '4xNomos8kSC', '4xLSDIRplusC', 'realesrnet-x4plus', 'realesrgan-x4plus-anime'] as const;
@@ -928,6 +928,244 @@ export interface HistoryItemSnapshot {
   status: JobStatus;
   inStat?: ImageStat;
   outStat?: ImageStat;
+  elapsedMs?: number;
+}
+
+export interface PreRunEtaEstimate {
+  seconds: number;
+  lowSeconds: number;
+  highSeconds: number;
+  tiles: number;
+  label: string;
+  basis: 'calibrated' | 'estimated';
+  sampleCount: number;
+}
+
+function estimateSingleModelSeconds(
+  width: number,
+  height: number,
+  modelId: string,
+  settings: Settings,
+  opts: {
+    customOnnxModels?: ModelSpec[];
+    history?: HistoryEntry[];
+    gpuName?: string | null;
+  },
+): { seconds: number; tiles: number; calibrated: boolean; sampleCount: number } {
+  const custom = opts.customOnnxModels || settings.customOnnxModels || [];
+  const engine = engineForModel(modelId, custom);
+  const spec = resolveModel(modelId, custom);
+  const mp = Math.max(0.05, (width * height) / 1_000_000);
+
+  let tiles = 1;
+  let secPerMp = 7.5;
+  let overheadSec = 2.5;
+  let tileOverheadSec = 0;
+  let overlapFactor = 1;
+  let multiplier = 1;
+
+  if (engine === 'onnx') {
+    const arch = (spec?.architecture || '').toUpperCase();
+    if (arch.includes('DAT')) {
+      secPerMp = 38;
+      overheadSec = 5;
+    } else if (arch.includes('PLKSR')) {
+      secPerMp = 6.5;
+      overheadSec = 2.5;
+    } else {
+      secPerMp = 11;
+      overheadSec = 3;
+    }
+    if (settings.onnxProvider === 'cpu') {
+      secPerMp *= 6.5;
+      overheadSec += 1;
+    }
+    const grid = computeTileGrid(width, height, settings.onnxTileSize || 256, settings.onnxOverlap || 16);
+    tiles = grid.length;
+    if (tiles > 1) {
+      const totalTilePx = grid.reduce((acc, t) => acc + t.width * t.height, 0);
+      overlapFactor = Math.max(1, Math.min(2.2, totalTilePx / Math.max(1, width * height)));
+      tileOverheadSec = tiles * 0.04;
+    }
+  } else {
+    secPerMp = 7.5;
+    overheadSec = 2.5;
+    const effTile = resolveEffectiveTileSize(
+      { ...settings, model: modelId },
+      opts.gpuName,
+    );
+    const reqOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : settings.tileOverlap;
+    if (settings.overlappedTiling || settings.qualityMode) {
+      const { cropSize, overlap } = resolveCropSizeForTile(effTile, reqOverlap);
+      const grid = computeTileGrid(width, height, cropSize, overlap);
+      tiles = grid.length;
+      if (tiles > 1) {
+        const totalTilePx = grid.reduce((acc, t) => acc + t.width * t.height, 0);
+        overlapFactor = Math.max(1, Math.min(2.8, totalTilePx / Math.max(1, width * height)));
+        tileOverheadSec = tiles * 0.14;
+      }
+    }
+    if (settings.tta || settings.qualityMode) {
+      multiplier *= 3.8;
+    }
+    if (settings.shiftedPass) {
+      multiplier *= 1.85;
+    }
+  }
+
+  // Calibrate base rate from recent completed runs with recorded elapsedMs + matching engine/model
+  let calibrated = false;
+  let sampleCount = 0;
+  if (opts.history && opts.history.length > 0) {
+    const rates: number[] = [];
+    for (const entry of opts.history) {
+      if (entry.engine && entry.engine !== engine) continue;
+      if (engine === 'onnx' && entry.provider && !entry.provider.toLowerCase().includes(settings.onnxProvider)) {
+        continue;
+      }
+      const sameModel =
+        entry.model === modelId ||
+        entry.model.toLowerCase() === (spec?.displayName || '').toLowerCase();
+      if (!sameModel) continue;
+      for (const it of entry.items || []) {
+        if (it.status !== 'done' || !it.elapsedMs || it.elapsedMs < 1500) continue;
+        if (!it.inStat?.width || !it.inStat?.height) continue;
+        const itemMp = Math.max(0.05, (it.inStat.width * it.inStat.height) / 1_000_000);
+        const netSec = Math.max(0.5, it.elapsedMs / 1000 - overheadSec);
+        rates.push(netSec / (itemMp * overlapFactor * multiplier));
+      }
+      if (rates.length >= 6) break;
+    }
+    if (rates.length > 0) {
+      rates.sort((a, b) => a - b);
+      const mid = Math.floor(rates.length / 2);
+      const median = rates.length % 2 === 0 ? (rates[mid - 1] + rates[mid]) / 2 : rates[mid];
+      if (Number.isFinite(median) && median > 0.2 && median < 600) {
+        const trust = Math.min(0.85, 0.4 + rates.length * 0.15);
+        secPerMp = secPerMp * (1 - trust) + median * trust;
+        calibrated = true;
+        sampleCount = rates.length;
+      }
+    }
+  }
+
+  const seconds = Math.max(1.5, overheadSec + mp * overlapFactor * secPerMp * multiplier + tileOverheadSec);
+  return { seconds, tiles, calibrated, sampleCount };
+}
+
+/**
+ * Estimates wall-clock duration for upscaling a single image BEFORE starting,
+ * combining exact tile counts, model/mode multipliers, and optional history calibration.
+ */
+export function estimateJobDuration(
+  inStat: Pick<ImageStat, 'width' | 'height' | 'bytes'> | undefined,
+  settings: Settings,
+  opts: {
+    customOnnxModels?: ModelSpec[];
+    history?: HistoryEntry[];
+    gpuName?: string | null;
+  } = {},
+): PreRunEtaEstimate {
+  const width = inStat?.width && inStat.width > 0 ? inStat.width : 1280;
+  const height = inStat?.height && inStat.height > 0 ? inStat.height : 960;
+
+  let seconds = 0;
+  let tiles = 0;
+  let calibrated = false;
+  let sampleCount = 0;
+
+  if (settings.autoMode) {
+    const passA = estimateSingleModelSeconds(
+      width,
+      height,
+      '4xPurePhoto-RealPLSKR',
+      { ...settings, autoMode: false, qualityMode: false, tta: false, shiftedPass: false, ensembleEnabled: false },
+      opts,
+    );
+    const passB = estimateSingleModelSeconds(
+      width,
+      height,
+      '4x-UltraSharpV2_Lite',
+      { ...settings, autoMode: false, qualityMode: false, tta: false, shiftedPass: false, ensembleEnabled: false },
+      opts,
+    );
+    seconds = passA.seconds + passB.seconds + 2.0;
+    tiles = passA.tiles + passB.tiles;
+    calibrated = passA.calibrated || passB.calibrated;
+    sampleCount = passA.sampleCount + passB.sampleCount;
+  } else {
+    const primary = estimateSingleModelSeconds(width, height, settings.model, settings, opts);
+    seconds = primary.seconds;
+    tiles = primary.tiles;
+    calibrated = primary.calibrated;
+    sampleCount = primary.sampleCount;
+
+    if (isEnsembleActive(settings)) {
+      const secondary = estimateSingleModelSeconds(width, height, settings.ensembleSecondaryModel, settings, opts);
+      seconds += secondary.seconds + 1.5;
+      tiles += secondary.tiles;
+      calibrated = calibrated && secondary.calibrated;
+      sampleCount = Math.min(sampleCount, secondary.sampleCount);
+    }
+  }
+
+  if (settings.faceRestore) {
+    seconds += 2.8;
+  }
+
+  const rounded = Math.max(2, Math.round(seconds));
+  const lowSeconds = Math.max(1, Math.round(rounded * 0.78));
+  const highSeconds = Math.max(lowSeconds + 1, Math.round(rounded * 1.28));
+
+  return {
+    seconds: rounded,
+    lowSeconds,
+    highSeconds,
+    tiles,
+    label: `~${formatDuration(rounded)}`,
+    basis: calibrated ? 'calibrated' : 'estimated',
+    sampleCount,
+  };
+}
+
+/** Sums pre-run duration estimates across all queued jobs (respecting per-image overrides). */
+export function estimateQueueDuration(
+  jobs: Pick<Job, 'inStat' | 'configOverride'>[],
+  globalSettings: Settings,
+  opts: {
+    customOnnxModels?: ModelSpec[];
+    history?: HistoryEntry[];
+    gpuName?: string | null;
+  } = {},
+): PreRunEtaEstimate | null {
+  if (!jobs.length) return null;
+  let totalSec = 0;
+  let totalLow = 0;
+  let totalHigh = 0;
+  let totalTiles = 0;
+  let allCalibrated = true;
+  let totalSamples = 0;
+
+  for (const job of jobs) {
+    const effective = resolveJobSettings(globalSettings, job);
+    const est = estimateJobDuration(job.inStat, effective, opts);
+    totalSec += est.seconds;
+    totalLow += est.lowSeconds;
+    totalHigh += est.highSeconds;
+    totalTiles += est.tiles;
+    if (est.basis !== 'calibrated') allCalibrated = false;
+    totalSamples += est.sampleCount;
+  }
+
+  return {
+    seconds: totalSec,
+    lowSeconds: totalLow,
+    highSeconds: totalHigh,
+    tiles: totalTiles,
+    label: `~${formatDuration(totalSec)}`,
+    basis: allCalibrated ? 'calibrated' : 'estimated',
+    sampleCount: totalSamples,
+  };
 }
 
 export interface HistoryEntry {
