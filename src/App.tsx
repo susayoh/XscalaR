@@ -92,9 +92,10 @@ export default function App() {
   });
   const [logCollapsed, setLogCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('xscalar.logCollapsed') === '1';
+      const saved = localStorage.getItem('xscalar.logCollapsed');
+      return saved === null ? true : saved === '1';
     } catch {
-      return false;
+      return true;
     }
   });
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
@@ -885,13 +886,13 @@ export default function App() {
         <div className="flex-1" />
 
         <span className="text-[11px] font-mono text-[#A6A29A] mr-1">
-          {completedCount}/{items.length} done
+          {items.length > 0 ? `${completedCount}/${items.length} done` : ''}
         </span>
         <button className={btn} onClick={() => void bridge()?.pickFiles().then((p) => p && addPaths(p))}>
           Open images
         </button>
         <button className={btn} onClick={() => void bridge()?.pickFolder().then((p) => (p ? addPaths([p]) : undefined))}>
-          Open folder
+          Folder
         </button>
         <button
           className={
@@ -904,23 +905,26 @@ export default function App() {
           {running ? (paused ? 'Paused' : 'Upscaling…') : 'Upscale All'}
         </button>
         {running && (
-          <button
-            className={
-              paused
-                ? btn + ' !border-[#E5A93C]/70 !bg-[#E5A93C]/15 !text-[#E5A93C]'
-                : btn
-            }
-            onClick={() =>
-              void (paused ? bridge()?.resumeQueue?.() : bridge()?.pauseQueue?.())
-            }
-            title={paused ? 'Resume upscaling from next tile' : 'Pause upscaling after the current tile finishes'}
-          >
-            {paused ? 'Resume' : 'Pause'}
-          </button>
+          <>
+            <button
+              className={
+                paused
+                  ? btn + ' !border-[#E5A93C]/70 !bg-[#E5A93C]/15 !text-[#E5A93C]'
+                  : btn
+              }
+              onClick={() =>
+                void (paused ? bridge()?.resumeQueue?.() : bridge()?.pauseQueue?.())
+              }
+              title={paused ? 'Resume upscaling from next tile' : 'Pause upscaling after the current tile finishes'}
+            >
+              {paused ? 'Resume' : 'Pause'}
+            </button>
+            <button className={btn} onClick={() => void bridge()?.cancelQueue()}>
+              Cancel
+            </button>
+          </>
         )}
-        <button className={btn} disabled={!running} onClick={() => void bridge()?.cancelQueue()}>
-          Cancel All
-        </button>
+        <div className="w-px h-4 bg-[#2A2824] mx-0.5 shrink-0" />
         <button className={btn} onClick={() => setSettingsOpen(true)} title="Settings (Ctrl+,)">
           Settings
         </button>
@@ -1072,13 +1076,7 @@ export default function App() {
           className={`${compact ? 'w-56 p-2.5 space-y-3' : 'w-60 p-3 space-y-4'} shrink-0 bg-[#141311] border-l border-[#2A2824] overflow-y-auto`}
         >
           <div className="flex items-center justify-between">
-            <span className={labelCls}>Quick Preset</span>
-            <button
-              onClick={() => setSettingsOpen(true)}
-              className="text-[10px] font-mono text-[#A6A29A] hover:text-[#D97757] cursor-pointer"
-            >
-              All settings →
-            </button>
+            <span className={labelCls}>Controls</span>
           </div>
 
           {sel && (
