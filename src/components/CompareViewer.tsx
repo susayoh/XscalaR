@@ -1318,18 +1318,45 @@ export function CompareViewer({
         onPointerLeave={hideLoupe}
         onDoubleClick={handleDoubleClick}
         className={`relative flex-1 overflow-hidden flex items-center justify-center min-h-0 select-none ${
-          hasTransparency ? 'checker-bg' : 'bg-[#141311]'
+          hasTransparency ? 'checker-bg' : 'studio-canvas'
         } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-none' : beforeSrc ? 'cursor-grab' : ''}`}
       >
         {/* Viewport-sized canvas: never creates 65MP DOM/GPU layers, zero black boxes, razor-sharp at every zoom */}
         <canvas ref={mainCanvasRef} className="absolute inset-0 w-full h-full block pointer-events-none" />
 
         {!beforeSrc && (
-          <div className="relative z-10 text-center px-6 space-y-2 pointer-events-none">
-            <div className="text-sm font-medium text-[#ECEAE4]">Drop images or a folder to begin</div>
-            <p className="text-xs text-[#6E6A63]">
-              Supports PNG, JPG, WebP, BMP · Ctrl+O to browse · Ctrl+V to paste from clipboard
-            </p>
+          <div className="relative z-10 pointer-events-none max-w-md w-full mx-6">
+            <div className="rounded-2xl border border-dashed border-[#3B362E] bg-[#161512]/75 backdrop-blur-sm px-8 py-10 text-center space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.45)]">
+              <div className="mx-auto w-12 h-12 rounded-xl bg-gradient-to-br from-[#D97757]/25 to-[#D4A853]/12 border border-[#D97757]/40 grid place-items-center shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#E08463" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
+                </svg>
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-xl font-serif-editorial font-semibold text-[#F1EFE9]">
+                  Drop images to upscale
+                </div>
+                <p className="text-xs text-[#8D887F] leading-relaxed">
+                  Drag files or a folder anywhere in the window, or use shortcuts below.
+                </p>
+              </div>
+              <div className="flex items-center justify-center gap-3 pt-1 text-[10.5px] font-mono text-[#A6A29A]">
+                <span className="inline-flex items-center gap-1.5"><span className="kbd-cap">Ctrl+O</span> Browse</span>
+                <span className="text-[#3C3831]">·</span>
+                <span className="inline-flex items-center gap-1.5"><span className="kbd-cap">Ctrl+V</span> Paste</span>
+                <span className="text-[#3C3831]">·</span>
+                <span className="inline-flex items-center gap-1.5"><span className="kbd-cap">Ctrl+Enter</span> Run</span>
+              </div>
+              <div className="flex items-center justify-center gap-1.5 pt-1">
+                {['PNG', 'JPG', 'WebP', 'BMP'].map((fmt) => (
+                  <span key={fmt} className="px-2 py-0.5 rounded-full bg-[#1F1D19] border border-[#2F2C27] text-[9.5px] font-mono text-[#7C776E]">
+                    {fmt}
+                  </span>
+                ))}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1399,8 +1426,13 @@ export function CompareViewer({
               opacity: splitHandlePos.x >= -14 && splitHandlePos.x <= viewport.w + 14 ? 1 : 0,
               pointerEvents: splitHandlePos.x >= -14 && splitHandlePos.x <= viewport.w + 14 ? 'auto' : 'none',
             }}
-            className="absolute z-20 w-5 h-5 rounded-full bg-[#D97757] border-2 border-[#141311] ring-1 ring-[#ECEAE4]/70 shadow-lg cursor-ew-resize hover:bg-[#E28769]"
-          />
+            className="absolute z-20 w-7 h-7 rounded-full bg-[#D97757] border-2 border-[#141311] ring-1 ring-[#ECEAE4]/80 shadow-[0_4px_14px_rgba(0,0,0,0.65)] cursor-ew-resize hover:bg-[#E88D6E] grid place-items-center transition-transform hover:scale-105"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#141311" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M6 4 2 8l4 4" />
+              <path d="m10 4 4 4-4 4" />
+            </svg>
+          </button>
         )}
 
         {/* Permanently mounted circular canvas loupe (instant <10ms show, zero crosshair!) */}

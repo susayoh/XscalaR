@@ -108,7 +108,7 @@ export function QueueSidebar({
   };
 
   return (
-    <aside className={`${compact ? 'w-60' : 'w-[272px]'} shrink-0 bg-[#141311] border-r border-[#2A2824] flex flex-col min-h-0`}>
+    <aside className={`${compact ? 'w-60' : 'w-[276px]'} shrink-0 bg-[#131210] border-r border-[#2A2722] flex flex-col min-h-0`}>
       {/* Tab bar */}
       <div className="flex border-b border-[#2A2824]">
         <button
@@ -157,9 +157,12 @@ export function QueueSidebar({
 
           <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1.5">
             {!items.length && (
-              <p className="text-xs text-[#A6A29A] px-1.5 py-6 text-center leading-relaxed">
-                Drag images or folders here, paste (Ctrl+V), or click <strong className="text-[#ECEAE4]">Open images</strong>.
-              </p>
+              <div className="mx-1 mt-3 px-3 py-6 rounded-lg border border-dashed border-[#2F2C27] bg-[#171613]/60 text-center space-y-1.5">
+                <div className="text-[11px] font-medium text-[#BDB8AE]">Queue is empty</div>
+                <p className="text-[10.5px] text-[#7A756C] leading-relaxed">
+                  Drop images here, press <span className="kbd-cap">Ctrl+V</span>, or click <strong className="text-[#ECEAE4] font-medium">Open images</strong>.
+                </p>
+              </div>
             )}
 
             {items.map((it, idx) => {
@@ -177,12 +180,12 @@ export function QueueSidebar({
                   onDrop={(e) => handleDrop(e, idx)}
                   onDragEnd={handleDragEnd}
                   onClick={() => onSelect(it.id)}
-                  className={`group relative rounded-md border transition-colors cursor-pointer ${
-                    compact ? 'p-1' : 'p-1.5'
+                  className={`group relative rounded-lg border transition-all duration-150 cursor-pointer ${
+                    compact ? 'p-1.5' : 'p-2'
                   } ${
                     isSelected
-                      ? 'bg-[#2C2A26] border-[#D97757]/60'
-                      : 'bg-[#22211E] border-[#312F2B] hover:bg-[#2C2A26]'
+                      ? 'bg-[#25221E] border-[#D97757]/55 border-l-2 border-l-[#D97757] shadow-[0_2px_10px_rgba(0,0,0,0.28)]'
+                      : 'bg-[#1A1815] border-[#2A2722] hover:bg-[#211F1B] hover:border-[#39352E]'
                   } ${dragIndex === idx ? 'opacity-50' : ''} ${
                     showDropBefore ? 'border-t-2 border-t-[#D97757]' : ''
                   } ${showDropAfter ? 'border-b-2 border-b-[#D97757]' : ''}`}
@@ -282,9 +285,9 @@ export function QueueSidebar({
                   </div>
 
                   {it.status === 'running' && (
-                    <div className="mt-1.5 h-1 rounded-full bg-[#141311] overflow-hidden">
+                    <div className="mt-1.5 h-1.5 rounded-full bg-[#12110F] border border-[#2A2722]/70 overflow-hidden">
                       <div
-                        className="h-full bg-[#D97757] transition-all duration-150"
+                        className="h-full progress-fill-warm rounded-full transition-all duration-200"
                         style={{ width: `${Math.max(2, Math.min(100, it.progress ?? 0))}%` }}
                       />
                     </div>

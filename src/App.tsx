@@ -936,12 +936,22 @@ export default function App() {
       {/* Header (hidden in distraction-free Full View mode) */}
       {!zenMode && (
       <header
-        className={`flex items-center gap-2 ${compact ? 'px-2.5 py-1.5' : 'px-3 py-2'} bg-[#141311] border-b border-[#2A2824] shrink-0`}
+        className={`flex items-center gap-2 ${compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'} bg-gradient-to-b from-[#171613] to-[#131210] border-b border-[#2A2722] shrink-0 shadow-[0_1px_0_rgba(255,248,235,0.03)]`}
       >
-        <span className="text-lg font-serif-editorial font-semibold tracking-tight">
-          Xscala<span className="text-[#D97757]">R</span>
-        </span>
-        <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/15 border border-[#D4A853]/50 text-[10px] font-mono text-[#D4A853]">
+        <div className="flex items-center gap-2 pr-1">
+          <div className="w-6 h-6 rounded-md bg-gradient-to-br from-[#D97757] to-[#B8593A] grid place-items-center shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_8px_rgba(217,119,87,0.3)] shrink-0">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="#141311" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 13 13 3" />
+              <path d="M8 3h5v5" />
+              <path d="M3 3l2.5 2.5" />
+              <path d="M10.5 10.5 13 13" />
+            </svg>
+          </div>
+          <span className="text-[19px] leading-none font-serif-editorial font-semibold tracking-tight text-[#F3F1EB]">
+            Xscala<span className="text-[#D97757]">R</span>
+          </span>
+        </div>
+        <span className="px-2 py-0.5 rounded-full bg-[#D4A853]/12 border border-[#D4A853]/40 text-[10px] font-mono text-[#E0B96B] tracking-tight">
           {activeMode === 'auto'
             ? 'Auto · Edge Blend + Judge'
             : `${activeMode === 'quality' ? 'Quality' : activeMode === 'fast' ? 'Fast' : 'Custom'} · ${activeEngineLabel}`}
@@ -987,7 +997,7 @@ export default function App() {
         <button
           className={
             btn +
-            ' !bg-[#D97757] hover:!bg-[#E28769] !border-[#D97757] text-white font-semibold'
+            ' btn-primary-glow !text-white font-semibold'
           }
           disabled={running || !items.length}
           onClick={() => void runAll()}
@@ -1163,7 +1173,7 @@ export default function App() {
         {/* Right quick inspector */}
         {!zenMode && (
         <aside
-          className={`${compact ? 'w-56 p-2.5 space-y-3' : 'w-60 p-3 space-y-4'} shrink-0 bg-[#141311] border-l border-[#2A2824] overflow-y-auto`}
+          className={`${compact ? 'w-60 p-2.5 space-y-2.5' : 'w-64 p-3 space-y-2.5'} shrink-0 bg-[#131210] border-l border-[#2A2722] overflow-y-auto`}
         >
           <div className="flex items-center justify-between">
             <span className={labelCls}>Controls</span>
@@ -1226,8 +1236,8 @@ export default function App() {
             </div>
           )}
 
-          <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-3' : 'space-y-3'}>
-          <div className="space-y-1.5">
+          <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-2.5' : 'space-y-2.5'}>
+          <div className="studio-card rounded-lg p-2.5 space-y-1.5">
             <div className="flex items-center justify-between">
               <span className={labelCls}>Recipes</span>
               <button
@@ -1300,7 +1310,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="space-y-1.5">
+          <div className="studio-card rounded-lg p-2.5 space-y-1.5">
             <div className="flex items-center justify-between">
               <span className={labelCls}>Mode</span>
               {activeMode === 'custom' && (
@@ -1354,7 +1364,7 @@ export default function App() {
             )}
           </div>
 
-          <div className={activeCfg.autoMode ? 'opacity-50' : ''}>
+          <div className={`studio-card rounded-lg p-2.5 ${activeCfg.autoMode ? 'opacity-50' : ''}`}>
             <div className="flex items-center justify-between">
               <div className={labelCls}>Model</div>
               {activeCfg.autoMode && (
@@ -1429,7 +1439,7 @@ export default function App() {
             )}
           </div>
 
-          <div>
+          <div className="studio-card rounded-lg p-2.5">
             <div className="flex items-center justify-between">
               <div className={labelCls}>Scale</div>
               {activeCfg.postDownscale && (
@@ -1459,7 +1469,7 @@ export default function App() {
             </div>
           </div>
 
-          <div>
+          <div className="studio-card rounded-lg p-2.5">
             <div className={labelCls}>Format</div>
             <select
               className={fieldCls + ' mt-1'}
@@ -1489,7 +1499,7 @@ export default function App() {
             )}
           </div>
 
-          <div>
+          <div className="studio-card rounded-lg p-2.5">
             <div className={labelCls}>Output</div>
             <div className="text-[10px] font-mono text-[#A6A29A] break-all mt-1">
               {activeCfg.outputDir || 'same folder as input'}

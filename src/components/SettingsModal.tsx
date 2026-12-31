@@ -88,7 +88,7 @@ interface SettingsModalProps {
   onPickOutputFolder: () => void;
 }
 
-const sectionCard = 'bg-[#181715] border border-[#2A2824] rounded-lg p-4 space-y-3';
+const sectionCard = 'studio-card rounded-xl p-4 space-y-3';
 const sectionTitle = 'text-[10.5px] font-mono uppercase tracking-wider text-[#D97757] font-semibold';
 const fieldCls =
   'w-full px-2.5 py-1.5 text-xs font-mono text-[#ECEAE4] bg-[#141311] border border-[#2A2824] rounded-md';
@@ -227,12 +227,12 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-5"
+      className="fixed inset-0 z-50 bg-black/72 backdrop-blur-[4px] flex items-center justify-center p-5"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-4xl h-[82vh] max-h-[760px] flex flex-col bg-[#1A1917] border border-[#312F2B] rounded-xl shadow-2xl overflow-hidden">
+      <div className="modal-enter w-full max-w-4xl h-[82vh] max-h-[760px] flex flex-col bg-[#181714] border border-[#34302A] rounded-2xl shadow-[0_28px_80px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,248,235,0.05)] overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3 bg-[#141311] border-b border-[#2A2824] shrink-0">
           <div className="flex items-center gap-3">
@@ -250,17 +250,17 @@ export function SettingsModal({
 
         {/* Body: Left tab rail + Right content */}
         <div className="flex-1 flex min-h-0">
-          <nav className="w-48 shrink-0 bg-[#141311] border-r border-[#2A2824] p-2.5 space-y-1 overflow-y-auto">
+          <nav className="w-48 shrink-0 bg-[#131210] border-r border-[#2A2722] p-2.5 space-y-1 overflow-y-auto">
             {TABS.map((t) => {
               const active = tab === t.id;
               return (
                 <button
                   key={t.id}
                   onClick={() => setTab(t.id)}
-                  className={`w-full text-left px-3 py-2 rounded-lg transition-colors cursor-pointer ${
+                  className={`w-full text-left px-3 py-2 rounded-lg transition-all duration-150 cursor-pointer ${
                     active
-                      ? 'bg-[#D97757]/15 border border-[#D97757]/45 text-[#ECEAE4]'
-                      : 'border border-transparent text-[#A6A29A] hover:bg-[#1E1C19] hover:text-[#ECEAE4]'
+                      ? 'bg-[#D97757]/14 border border-[#D97757]/40 border-l-2 border-l-[#D97757] text-[#ECEAE4] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
+                      : 'border border-transparent text-[#A6A29A] hover:bg-[#1C1A17] hover:text-[#ECEAE4]'
                   }`}
                 >
                   <div className={`text-xs font-medium ${active ? 'text-[#D97757]' : ''}`}>
