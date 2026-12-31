@@ -63,6 +63,10 @@ import {
   upscaleWithOverlappedTiles,
   validateImageFile,
 } from './tiler';
+import { hasPostPolish, hasPreProcess } from '../src/lib/image-ops';
+import { applyPreProcessFile, writePostPolishedFile } from './image-ops';
+import { clearThumbCache, getOrCreateThumbnailPath } from './thumb-cache';
+import { getImagePixelStatsAsync, shutdownVerifyWorker, validateImageFileAsync } from './verify-runner';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -459,34 +463,37 @@ async function postProcessOutput(
   settings: Settings,
   alreadyDownscaled: boolean,
   targetSize?: { width: number; height: number },
+  referenceInputPath?: string,
 ): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const sharp = require('sharp');
-  const meta = await sharp(tempPngPath).metadata();
+  const meta = await sharp(tempPngPath, { limitInputPixels: false }).metadata();
   const srcW = meta.width || 0;
   const srcH = meta.height || 0;
   const shouldHalf = settings.postDownscale && !alreadyDownscaled && !targetSize;
   const desired = targetSize ?? (shouldHalf && srcW > 0 ? downscaleHalfSize(srcW, srcH) : { width: srcW, height: srcH });
   const needsResize = srcW > 0 && srcH > 0 && (desired.width !== srcW || desired.height !== srcH);
+  const doPolish = hasPostPolish(settings);
 
-  if (settings.format === 'png' && !needsResize) {
+  if (settings.format === 'png' && !needsResize && !doPolish) {
     fs.mkdirSync(path.dirname(finalOutputPath), { recursive: true });
     fs.copyFileSync(tempPngPath, finalOutputPath);
     return;
   }
 
-  let pipeline = sharp(tempPngPath);
-  if (needsResize) {
-    pipeline = pipeline.resize(desired.width, desired.height, { kernel: 'lanczos3' });
-  }
-  fs.mkdirSync(path.dirname(finalOutputPath), { recursive: true });
-  if (settings.format === 'jpg') {
-    await pipeline.flatten({ background: { r: 0, g: 0, b: 0 } }).jpeg({ quality: clampJpgQuality(settings.jpgQuality), mozjpeg: false }).toFile(finalOutputPath);
-  } else if (settings.format === 'webp') {
-    await pipeline.webp({ quality: 92 }).toFile(finalOutputPath);
-  } else {
-    await pipeline.png({ compressionLevel: 6 }).toFile(finalOutputPath);
-  }
+  await writePostPolishedFile({
+    sourcePath: tempPngPath,
+    referenceInputPath,
+    outPath: finalOutputPath,
+    format: settings.format,
+    jpgQuality: clampJpgQuality(settings.jpgQuality),
+    targetSize: needsResize ? desired : undefined,
+    polish: {
+      postColorMatch: Boolean(settings.postColorMatch),
+      postSharpen: settings.postSharpen || 0,
+      postGrain: settings.postGrain || 0,
+    },
+  });
 }
 
 function persistLastTileForGpuModel(gpuName: string | null, model: Settings['model'], tileSize: number) {
@@ -535,6 +542,27 @@ async function executeModelTarget(
   const engine = engineForModel(target.modelId, customModels);
   const modelSettings: Settings = { ...safeSettings, model: target.modelId };
 
+  // Optional CPU pre-processing (JPEG de-block, denoise, light deblur) before inference
+  let effectiveInputPath = job.input;
+  let preTmpPath: string | null = null;
+  if (hasPreProcess(modelSettings)) {
+    preTmpPath = path.join(os.tmpdir(), `xscalar-pre-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
+    const didPre = await applyPreProcessFile(job.input, preTmpPath, {
+      preDenoise: modelSettings.preDenoise || 0,
+      preDeblock: Boolean(modelSettings.preDeblock),
+      preDeblur: modelSettings.preDeblur || 0,
+    });
+    if (didPre) {
+      effectiveInputPath = preTmpPath;
+      const bits: string[] = [];
+      if (modelSettings.preDeblock) bits.push('de-block');
+      if (modelSettings.preDenoise > 0) bits.push(`denoise ${modelSettings.preDenoise}%`);
+      if (modelSettings.preDeblur > 0) bits.push(`deblur ${modelSettings.preDeblur}%`);
+      callbacks.onLog(`Pre-processing (${bits.join(', ')})…`);
+    }
+  }
+
+  try {
   if (engine === 'onnx') {
     if (!spec) {
       throw new Error(`Unknown ONNX model: ${target.modelId}`);
@@ -562,43 +590,74 @@ async function executeModelTarget(
       }
     }
 
-    const res = await runOnnxInWorker(
-      {
-        modelPath,
-        modelSpec: spec,
-        inputPath: job.input,
-        outputPath: job.output,
-        preferredProvider: modelSettings.onnxProvider || 'dml',
-        tileSize: modelSettings.onnxTileSize || 256,
-        overlap: modelSettings.onnxOverlap ?? 32,
-        targetScale: effectiveScale(modelSettings),
-        postDownscale: modelSettings.postDownscale,
-        format: modelSettings.format,
-        jpgQuality: modelSettings.jpgQuality,
-        allowFp16: modelSettings.onnxAllowFp16,
-        resumeDir,
-      },
-      {
-        onWorker: (w) => {
-          currentWorker = w;
-          if (w && queuePaused) {
-            try {
-              w.postMessage({ type: 'pause' });
-            } catch {
-              // ignore
+    const doOnnxPolish = hasPostPolish(modelSettings);
+    const onnxOutPath = doOnnxPolish
+      ? path.join(os.tmpdir(), `xscalar-post-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
+      : job.output;
+
+    let res;
+    try {
+      res = await runOnnxInWorker(
+        {
+          modelPath,
+          modelSpec: spec,
+          inputPath: effectiveInputPath,
+          outputPath: onnxOutPath,
+          preferredProvider: modelSettings.onnxProvider || 'dml',
+          tileSize: modelSettings.onnxTileSize || 256,
+          overlap: modelSettings.onnxOverlap ?? 32,
+          targetScale: effectiveScale(modelSettings),
+          postDownscale: modelSettings.postDownscale,
+          format: doOnnxPolish ? 'png' : modelSettings.format,
+          jpgQuality: modelSettings.jpgQuality,
+          allowFp16: modelSettings.onnxAllowFp16,
+          resumeDir,
+        },
+        {
+          onWorker: (w) => {
+            currentWorker = w;
+            if (w && queuePaused) {
+              try {
+                w.postMessage({ type: 'pause' });
+              } catch {
+                // ignore
+              }
             }
-          }
+          },
+          onLog: callbacks.onLog,
+          onProgress: callbacks.onProgress,
+          onPaused: (paused) => {
+            if (lastHudState?.running) {
+              updateBackgroundProgress({ ...lastHudState, paused });
+            }
+          },
+          isCancelled: callbacks.isCancelled,
         },
-        onLog: callbacks.onLog,
-        onProgress: callbacks.onProgress,
-        onPaused: (paused) => {
-          if (lastHudState?.running) {
-            updateBackgroundProgress({ ...lastHudState, paused });
-          }
-        },
-        isCancelled: callbacks.isCancelled,
-      },
-    );
+      );
+      if (doOnnxPolish) {
+        const pNotes: string[] = [];
+        if (modelSettings.postColorMatch) pNotes.push('color match');
+        if (modelSettings.postSharpen > 0) pNotes.push(`sharpen ${modelSettings.postSharpen}%`);
+        if (modelSettings.postGrain > 0) pNotes.push(`grain ${modelSettings.postGrain}%`);
+        callbacks.onLog(`Post-polish (${pNotes.join(', ')}) → ${job.output}`);
+        await writePostPolishedFile({
+          sourcePath: onnxOutPath,
+          referenceInputPath: job.input,
+          outPath: job.output,
+          format: modelSettings.format,
+          jpgQuality: clampJpgQuality(modelSettings.jpgQuality),
+          polish: {
+            postColorMatch: Boolean(modelSettings.postColorMatch),
+            postSharpen: modelSettings.postSharpen || 0,
+            postGrain: modelSettings.postGrain || 0,
+          },
+        });
+      }
+    } finally {
+      if (doOnnxPolish) {
+        fs.rmSync(onnxOutPath, { force: true });
+      }
+    }
 
     persistLastOnnxTile(res.provider, spec.id, res.usedTileSize);
     return {
@@ -639,12 +698,12 @@ async function executeModelTarget(
     let rerunTiles: number[] = [];
     let runGpu: string | null = lastDetectedGpu;
 
-    const inputHeader = statImage(job.input);
+    const inputHeader = statImage(effectiveInputPath);
     const hasInputDims = Boolean(inputHeader.width && inputHeader.height);
 
     if ((modelSettings.overlappedTiling || modelSettings.qualityMode) && hasInputDims) {
       const result = await upscaleWithOverlappedTiles(
-        job.input,
+        effectiveInputPath,
         tempEngineOutput,
         modelSettings,
         engineScale,
@@ -667,13 +726,13 @@ async function executeModelTarget(
         );
       }
     } else {
-      const inputStats = getImagePixelStats(job.input);
+      const inputStats = await getImagePixelStatsAsync(effectiveInputPath, getImagePixelStats);
       const expected =
         inputHeader.width && inputHeader.height
           ? { width: inputHeader.width * engineScale, height: inputHeader.height * engineScale }
           : undefined;
       const res = await runEngineWithRetry(
-        job.input,
+        effectiveInputPath,
         tempEngineOutput,
         modelSettings,
         { scale: engineScale, format: useTemp ? 'png' : modelSettings.format, tileSize: usedTileSize },
@@ -705,18 +764,21 @@ async function executeModelTarget(
         notes.push(`${engineScale}x→${desiredScale}x Lanczos3`);
       }
       if (modelSettings.format === 'jpg') notes.push(`JPG quality ${modelSettings.jpgQuality}%`);
+      if (modelSettings.postColorMatch) notes.push('color match');
+      if (modelSettings.postSharpen > 0) notes.push(`sharpen ${modelSettings.postSharpen}%`);
+      if (modelSettings.postGrain > 0) notes.push(`grain ${modelSettings.postGrain}%`);
       if (notes.length) {
         callbacks.onLog(`Post-processing (${notes.join(', ')}) → ${job.output}`);
       }
-      await postProcessOutput(tempEngineOutput, job.output, modelSettings, alreadyDownscaled, targetSize);
+      await postProcessOutput(tempEngineOutput, job.output, modelSettings, alreadyDownscaled, targetSize, job.input);
     }
 
     if (!fs.existsSync(job.output)) {
       throw new Error('Post-processing finished but output file was not created');
     }
 
-    const finalInputStats = getImagePixelStats(job.input);
-    validateImageFile(job.output, finalInputStats);
+    const finalInputStats = await getImagePixelStatsAsync(job.input, getImagePixelStats);
+    await validateImageFileAsync(job.output, finalInputStats, undefined, validateImageFile);
     persistLastTileForGpuModel(runGpu, modelSettings.model, usedTileSize);
 
     return {
@@ -729,6 +791,11 @@ async function executeModelTarget(
   } finally {
     if (useTemp) {
       fs.rmSync(tempEngineOutput, { force: true });
+    }
+  }
+  } finally {
+    if (preTmpPath) {
+      fs.rmSync(preTmpPath, { force: true });
     }
   }
 }
@@ -869,7 +936,7 @@ async function executeWithOptionalEnsemble(
         jpgQuality: jobSettings.jpgQuality,
         onLog: callbacks.onLog,
       });
-      validateImageFile(job.output, getImagePixelStats(job.input));
+      await validateImageFileAsync(job.output, await getImagePixelStatsAsync(job.input, getImagePixelStats), undefined, validateImageFile);
       callbacks.onProgress(100);
 
       const autoSummary = `Auto [${plan.category}] · ${sameModel ? plan.primaryModel : `${plan.primaryModel}+${plan.secondaryModel}`}`;
@@ -945,7 +1012,7 @@ async function executeWithOptionalEnsemble(
 
     callbacks.onLog(`Blending ${pctA}% / ${pctB}% → ${job.output}`);
     await blendImageFiles(passAPath, passBPath, job.output, primaryWeight, jobSettings.format, jobSettings.jpgQuality);
-    validateImageFile(job.output, getImagePixelStats(job.input));
+    await validateImageFileAsync(job.output, await getImagePixelStatsAsync(job.input, getImagePixelStats), undefined, validateImageFile);
     callbacks.onProgress(100);
 
     const provider =
@@ -1777,6 +1844,18 @@ app.whenReady().then(() => {
       return null;
     }
   });
+  ipcMain.handle('thumb-url', async (_e, p: string) => {
+    try {
+      if (!p || !isImagePath(p) || !fs.existsSync(p)) return null;
+      const thumbPath = await getOrCreateThumbnailPath(p, app.getPath('userData'));
+      if (thumbPath && fs.existsSync(thumbPath)) {
+        return `xscalar-img://local/?p=${encodeURIComponent(thumbPath)}`;
+      }
+      return `xscalar-img://local/?p=${encodeURIComponent(p)}&t=${Math.floor(fs.statSync(p).mtimeMs)}`;
+    } catch {
+      return null;
+    }
+  });
   ipcMain.handle('dataurl', (_e, p: string) => {
     try {
       const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
@@ -1900,6 +1979,11 @@ app.whenReady().then(() => {
       protectedPaths,
     });
   });
+  ipcMain.handle('maintenance:clear-thumbs', () => {
+    const res = clearThumbCache(app.getPath('userData'));
+    const usage = measureDiskUsage({ userDataDir: app.getPath('userData'), tempDir: os.tmpdir() });
+    return { ...res, usage };
+  });
   ipcMain.handle('maintenance:open-user-data', () => {
     void shell.openPath(app.getPath('userData'));
     return true;
@@ -1965,6 +2049,7 @@ app.on('before-quit', () => {
   faceDownloadAbort?.abort();
   current?.kill();
   if (currentWorker) void currentWorker.terminate();
+  shutdownVerifyWorker();
 });
 
 app.on('window-all-closed', () => {

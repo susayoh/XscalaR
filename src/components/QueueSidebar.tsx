@@ -7,6 +7,7 @@ import type { WatchFolderStatus } from '../vite-env';
 
 export interface QueueItem extends Job {
   thumb?: string;
+  smallThumb?: string;
   outThumb?: string;
 }
 
@@ -187,9 +188,9 @@ export function QueueSidebar({
                   } ${showDropAfter ? 'border-b-2 border-b-[#D97757]' : ''}`}
                 >
                   <div className="flex gap-2 items-center">
-                    {it.thumb ? (
+                    {(it.smallThumb || it.thumb) ? (
                       <img
-                        src={it.thumb}
+                        src={it.smallThumb || it.thumb}
                         draggable={false}
                         decoding="async"
                         loading="lazy"

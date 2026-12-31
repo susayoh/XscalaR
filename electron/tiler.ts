@@ -1,5 +1,6 @@
 import { ChildProcess, execFile } from 'child_process';
 import { nativeImage } from 'electron';
+import { getImagePixelStatsAsync, validateImageFileAsync } from './verify-runner';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -378,7 +379,7 @@ export async function runEngineWithRetry(
       const safeCb: RunEngineCallbacks = retries === 0 ? cb : { ...cb, onProgress: () => {} };
       const { gpuName } = await runEngineOnce(settings.exePath, args, safeCb);
       if (gpuName) lastGpu = gpuName;
-      validateImageFile(outputPath, inputStats, expectedSize);
+      await validateImageFileAsync(outputPath, inputStats, expectedSize, validateImageFile);
       return { usedTileSize: tileSize, retries, gpuName: lastGpu };
     } catch (err) {
       if (cb.isCancelled()) throw err;
@@ -590,7 +591,7 @@ export async function upscaleWithOverlappedTiles(
   const { cropSize, overlap: effectiveOverlap } = resolveCropSizeForTile(activeTileSize, requestedOverlap);
 
   const tiles = computeTileGrid(inW, inH, cropSize, effectiveOverlap);
-  const inputStats = getImagePixelStats(inputPath);
+  const inputStats = await getImagePixelStatsAsync(inputPath, getImagePixelStats);
   const runSettings: Settings = {
     ...settings,
     threads: effectiveThreads,
@@ -704,7 +705,7 @@ export async function upscaleWithOverlappedTiles(
 
       if (allowResume && fs.existsSync(targetOutPaths[i])) {
         try {
-          validateImageFile(targetOutPaths[i], stats, expected);
+          await validateImageFileAsync(targetOutPaths[i], stats, expected, validateImageFile);
           if (prefix === 't') manifest.completedTiles.push(i);
           continue;
         } catch {
@@ -803,7 +804,7 @@ export async function upscaleWithOverlappedTiles(
         // Keep any tile that already finished cleanly before a batch error instead of re-running all 16!
         if (fs.existsSync(producedPath)) {
           try {
-            validateImageFile(producedPath, tileInStats, expected);
+            await validateImageFileAsync(producedPath, tileInStats, expected, validateImageFile);
             fs.renameSync(producedPath, destPath);
             verified = true;
           } catch (vErr) {
@@ -927,10 +928,15 @@ export async function upscaleWithOverlappedTiles(
               height: tile.height * engineScale,
             });
           fs.writeFileSync(tilePaths[flag.index], croppedBack.toPNG());
-          validateImageFile(tilePaths[flag.index], undefined, {
-            width: tile.width * engineScale,
-            height: tile.height * engineScale,
-          });
+          await validateImageFileAsync(
+            tilePaths[flag.index],
+            undefined,
+            {
+              width: tile.width * engineScale,
+              height: tile.height * engineScale,
+            },
+            validateImageFile,
+          );
           rerunTiles.push(flag.index);
         } catch (err) {
           log(`Rerun for flagged tile #${flag.index + 1} failed (${err instanceof Error ? err.message : err})`);

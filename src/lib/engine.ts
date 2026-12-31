@@ -1,5 +1,6 @@
 import type { QualityScorecard } from './auto-mode';
 import type { FaceRestoreModelId } from './face-restore';
+import { clampPct, hasPostPolish } from './image-ops';
 import { engineForModel, ONNX_PRESETS, resolveModel } from './models';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
@@ -308,6 +309,136 @@ export interface Settings {
   watchFolderPath: string;
   watchFolderEnabled: boolean;
   watchFolderAutoRun: boolean;
+  preDenoise: number;
+  preDeblock: boolean;
+  preDeblur: number;
+  postColorMatch: boolean;
+  postSharpen: number;
+  postGrain: number;
+  customRecipes: RecipePreset[];
+}
+
+export interface RecipePreset {
+  id: string;
+  name: string;
+  description: string;
+  builtin?: boolean;
+  patch: JobConfigOverride;
+}
+
+export const BUILTIN_RECIPES: readonly RecipePreset[] = [
+  {
+    id: 'builtin-portrait',
+    name: 'Portrait',
+    description: 'Natural skin & eyes with face restore, color match, and subtle grain.',
+    builtin: true,
+    patch: {
+      autoMode: false,
+      qualityMode: false,
+      tta: false,
+      model: '4xPurePhoto-RealPLSKR',
+      faceRestore: true,
+      faceRestoreModel: 'gfpgan-1.4',
+      faceRestoreStrength: 0.6,
+      preDenoise: 0,
+      preDeblock: false,
+      preDeblur: 0,
+      postColorMatch: true,
+      postSharpen: 0,
+      postGrain: 12,
+    },
+  },
+  {
+    id: 'builtin-photo-clean',
+    name: 'Photo Clean',
+    description: 'Light denoise before upscaling, color match, and crisp finish.',
+    builtin: true,
+    patch: {
+      autoMode: false,
+      qualityMode: false,
+      tta: false,
+      model: 'realesrgan-x4plus',
+      faceRestore: false,
+      preDenoise: 25,
+      preDeblock: false,
+      preDeblur: 0,
+      postColorMatch: true,
+      postSharpen: 15,
+      postGrain: 0,
+    },
+  },
+  {
+    id: 'builtin-old-jpeg',
+    name: 'Old JPEG',
+    description: 'De-blocks compressed JPEGs and reduces noise before restoring detail.',
+    builtin: true,
+    patch: {
+      autoMode: false,
+      qualityMode: false,
+      tta: false,
+      model: '4xNomos8kSC',
+      faceRestore: false,
+      preDenoise: 30,
+      preDeblock: true,
+      preDeblur: 0,
+      postColorMatch: true,
+      postSharpen: 10,
+      postGrain: 0,
+    },
+  },
+  {
+    id: 'builtin-anime',
+    name: 'Anime',
+    description: 'Sharp line art & clean flat colors without face restoration.',
+    builtin: true,
+    patch: {
+      autoMode: false,
+      qualityMode: false,
+      tta: false,
+      model: 'realesrgan-x4plus-anime',
+      scale: 4,
+      postDownscale: false,
+      faceRestore: false,
+      preDenoise: 0,
+      preDeblock: false,
+      preDeblur: 0,
+      postColorMatch: false,
+      postSharpen: 0,
+      postGrain: 0,
+    },
+  },
+  {
+    id: 'builtin-print-4x',
+    name: 'Print 4x',
+    description: 'Quality mode (TTA + 64px overlap), lossless PNG, color match & light sharpen.',
+    builtin: true,
+    patch: {
+      autoMode: false,
+      qualityMode: true,
+      overlappedTiling: true,
+      tileOverlap: 64,
+      tileSize: 256,
+      threads: '1:1:1',
+      tta: true,
+      scale: 4,
+      postDownscale: false,
+      format: 'png',
+      postColorMatch: true,
+      postSharpen: 10,
+      postGrain: 0,
+    },
+  },
+] as const;
+
+export function createCustomRecipe(name: string, settings: Settings, id?: string): RecipePreset {
+  const cleanName = name.trim().slice(0, 32) || 'My Recipe';
+  return {
+    id: id || `recipe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    description: `${settings.model} · ${effectiveScale(settings)}x · ${settings.format.toUpperCase()}`,
+    builtin: false,
+    patch: pickJobConfigOverride(settings),
+  };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -351,6 +482,13 @@ export const DEFAULT_SETTINGS: Settings = {
   watchFolderPath: '',
   watchFolderEnabled: false,
   watchFolderAutoRun: true,
+  preDenoise: 0,
+  preDeblock: false,
+  preDeblur: 0,
+  postColorMatch: false,
+  postSharpen: 0,
+  postGrain: 0,
+  customRecipes: [],
 };
 
 export function parseGpuName(line: string): string | null {
@@ -780,8 +918,10 @@ export function effectiveScale(s: Pick<Settings, 'scale' | 'postDownscale'>): 2 
   return s.postDownscale ? 2 : s.scale;
 }
 
-export function needsPostProcess(s: Pick<Settings, 'postDownscale' | 'format'>): boolean {
-  return Boolean(s.postDownscale) || s.format === 'jpg';
+export function needsPostProcess(
+  s: Partial<Pick<Settings, 'postDownscale' | 'format' | 'postColorMatch' | 'postSharpen' | 'postGrain'>>,
+): boolean {
+  return Boolean(s.postDownscale) || s.format === 'jpg' || hasPostPolish(s);
 }
 
 export function downscaleHalfSize(width: number, height: number): { width: number; height: number } {
@@ -840,6 +980,12 @@ export type JobConfigOverride = Partial<
     | 'ensembleSecondaryModel'
     | 'ensembleWeight'
     | 'autoMode'
+    | 'preDenoise'
+    | 'preDeblock'
+    | 'preDeblur'
+    | 'postColorMatch'
+    | 'postSharpen'
+    | 'postGrain'
   >
 >;
 
@@ -870,6 +1016,12 @@ export const JOB_OVERRIDE_KEYS: readonly (keyof JobConfigOverride)[] = [
   'ensembleSecondaryModel',
   'ensembleWeight',
   'autoMode',
+  'preDenoise',
+  'preDeblock',
+  'preDeblur',
+  'postColorMatch',
+  'postSharpen',
+  'postGrain',
 ] as const;
 
 export function pickJobConfigOverride(patch: Partial<Settings>): JobConfigOverride {
@@ -896,6 +1048,10 @@ export function resolveJobSettings(base: Settings, job?: Pick<Job, 'configOverri
     tileOverlap: clampOverlap(merged.tileOverlap),
     jpgQuality: clampJpgQuality(merged.jpgQuality),
     ensembleWeight: clampEnsembleWeight(merged.ensembleWeight),
+    preDenoise: clampPct(merged.preDenoise),
+    preDeblur: clampPct(merged.preDeblur),
+    postSharpen: clampPct(merged.postSharpen),
+    postGrain: clampPct(merged.postGrain),
   };
 }
 

@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
+  BUILTIN_RECIPES,
   clampEnsembleWeight,
   clampJpgQuality,
   clampOverlap,
+  createCustomRecipe,
   detectUpscaleMode,
   effectiveModelLabel,
   effectiveScale,
@@ -17,6 +19,7 @@ import {
   UPSCALE_MODE_INFO,
 } from '../lib/engine';
 import type { Density, Format, Settings } from '../lib/engine';
+import { clampPct } from '../lib/image-ops';
 import {
   ALL_FACE_MODELS,
   clampCodeformerFidelity,
@@ -135,6 +138,7 @@ export function SettingsModal({
   const [diskUsage, setDiskUsage] = useState<DiskUsageReport | null>(null);
   const [cleaningTemp, setCleaningTemp] = useState(false);
   const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
+  const [newRecipeName, setNewRecipeName] = useState('');
 
   const refreshDiskUsage = async () => {
     const res = await window.xscalar?.getDiskUsage?.();
@@ -310,6 +314,69 @@ export function SettingsModal({
                       ? 'Custom settings are active in Processing. Pick Fast, Quality, or Auto to reset.'
                       : UPSCALE_MODE_INFO[activeMode].summary}
                   </p>
+                </section>
+
+                <section className={sectionCard}>
+                  <span className={sectionTitle}>Recipes</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {BUILTIN_RECIPES.map((r) => (
+                      <button
+                        key={r.id}
+                        title={r.description}
+                        onClick={() => onSave({ ...settings, ...r.patch })}
+                        className={`${pillBase} ${pillIdle}`}
+                      >
+                        {r.name}
+                      </button>
+                    ))}
+                  </div>
+                  {(settings.customRecipes || []).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {(settings.customRecipes || []).map((r) => (
+                        <div key={r.id} className="inline-flex items-center rounded border border-[#D97757]/40 bg-[#141311] overflow-hidden">
+                          <button
+                            title={r.description}
+                            onClick={() => onSave({ ...settings, ...r.patch })}
+                            className="px-2 py-1 text-[10.5px] font-mono text-[#ECEAE4] hover:text-[#D97757] cursor-pointer"
+                          >
+                            {r.name}
+                          </button>
+                          <button
+                            title={`Delete ${r.name}`}
+                            onClick={() =>
+                              onSave({
+                                ...settings,
+                                customRecipes: (settings.customRecipes || []).filter((x) => x.id !== r.id),
+                              })
+                            }
+                            className="px-1.5 py-1 text-[10px] text-[#6E6A63] hover:text-rose-300 border-l border-[#2A2824] cursor-pointer"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      className={fieldCls + ' !max-w-xs'}
+                      placeholder="Save current settings as recipe…"
+                      value={newRecipeName}
+                      onChange={(e) => setNewRecipeName(e.target.value)}
+                    />
+                    <button
+                      disabled={!newRecipeName.trim()}
+                      className={btnCls}
+                      onClick={() => {
+                        const r = createCustomRecipe(newRecipeName, settings);
+                        onSave({ ...settings, customRecipes: [...(settings.customRecipes || []), r] });
+                        setNewRecipeName('');
+                      }}
+                    >
+                      Save recipe
+                    </button>
+                  </div>
                 </section>
 
                 <section className={sectionCard}>
@@ -980,6 +1047,95 @@ export function SettingsModal({
                 </section>
 
                 <section className={sectionCard}>
+                  <span className={sectionTitle}>Pre-Process Cleanup & Post-Polish</span>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-2.5">
+                      <label className="flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settings.preDeblock)}
+                          onChange={(e) => onSave({ ...settings, preDeblock: e.target.checked })}
+                          className="accent-[#D97757] w-3.5 h-3.5"
+                        />
+                        <span className="text-xs text-[#ECEAE4]">JPEG de-block before upscaling</span>
+                      </label>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                          <span>Pre-denoise</span>
+                          <span className="font-mono text-[#ECEAE4]">{clampPct(settings.preDenoise)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={clampPct(settings.preDenoise)}
+                          onChange={(e) => onSave({ ...settings, preDenoise: Number(e.target.value) })}
+                          className="w-full accent-[#D97757] cursor-pointer"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                          <span>Pre-deblur</span>
+                          <span className="font-mono text-[#ECEAE4]">{clampPct(settings.preDeblur)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={clampPct(settings.preDeblur)}
+                          onChange={(e) => onSave({ ...settings, preDeblur: Number(e.target.value) })}
+                          className="w-full accent-[#D97757] cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <label className="flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settings.postColorMatch)}
+                          onChange={(e) => onSave({ ...settings, postColorMatch: e.target.checked })}
+                          className="accent-[#D97757] w-3.5 h-3.5"
+                        />
+                        <span className="text-xs text-[#ECEAE4]">Color match output to original</span>
+                      </label>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                          <span>Post-sharpen</span>
+                          <span className="font-mono text-[#ECEAE4]">{clampPct(settings.postSharpen)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={clampPct(settings.postSharpen)}
+                          onChange={(e) => onSave({ ...settings, postSharpen: Number(e.target.value) })}
+                          className="w-full accent-[#D97757] cursor-pointer"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-[#A6A29A]">
+                          <span>Film grain recovery</span>
+                          <span className="font-mono text-[#ECEAE4]">{clampPct(settings.postGrain)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={clampPct(settings.postGrain)}
+                          onChange={(e) => onSave({ ...settings, postGrain: Number(e.target.value) })}
+                          className="w-full accent-[#D97757] cursor-pointer"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className={sectionCard}>
                   <div className="flex items-center justify-between">
                     <label className="flex items-center gap-2 cursor-pointer select-none">
                       <input
@@ -1268,12 +1424,13 @@ export function SettingsModal({
                     </span>
                   </div>
                   {diskUsage && (
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
                       {[
                         { label: 'Engine', stat: diskUsage.engine },
                         { label: 'ONNX', stat: diskUsage.onnxModels },
                         { label: 'Faces', stat: diskUsage.faceModels },
                         { label: 'Pasted', stat: diskUsage.pasted },
+                        { label: 'Thumbs', stat: diskUsage.thumbs },
                         { label: 'Temp', stat: diskUsage.temp },
                       ].map((row) => (
                         <div key={row.label} className="p-2 rounded border border-[#2A2824] bg-[#141311]">
@@ -1295,6 +1452,18 @@ export function SettingsModal({
                       title={running ? 'Wait for the current job to finish' : 'Remove leftover xscalar-* temp files'}
                     >
                       {cleaningTemp ? 'Cleaning…' : 'Clean temp files'}
+                    </button>
+                    <button
+                      className={btnCls}
+                      disabled={!diskUsage || diskUsage.thumbs.bytes === 0}
+                      onClick={() => {
+                        void window.xscalar?.clearThumbCache?.().then((res) => {
+                          setDiskUsage(res.usage);
+                          setCleanupMsg(`Cleared ${res.removed} thumb${res.removed === 1 ? '' : 's'} (${formatBytes(res.freedBytes)}).`);
+                        });
+                      }}
+                    >
+                      Clear thumbs
                     </button>
                     <button className={btnCls} onClick={() => void window.xscalar?.openUserData?.()}>
                       Open data folder

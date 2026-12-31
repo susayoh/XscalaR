@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BUILTIN_RECIPES,
   clampEnsembleWeight,
   clampJpgQuality,
   computeJobOutputPath,
+  createCustomRecipe,
   DEFAULT_SETTINGS,
   detectUpscaleMode,
   effectiveModelLabel,
@@ -22,7 +24,8 @@ import {
   resolveJobSettings,
   UPSCALE_MODE_INFO,
 } from './lib/engine';
-import type { Format, HistoryEntry, Settings } from './lib/engine';
+import type { Format, HistoryEntry, RecipePreset, Settings } from './lib/engine';
+import { clampPct, hasPostPolish, hasPreProcess } from './lib/image-ops';
 import {
   clampCodeformerFidelity,
   clampFaceStrength,
@@ -109,6 +112,8 @@ export default function App() {
     }
   });
   const [resizingLog, setResizingLog] = useState(false);
+  const [savingRecipe, setSavingRecipe] = useState(false);
+  const [recipeName, setRecipeName] = useState('');
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -192,13 +197,24 @@ export default function App() {
     return b.dataUrl(filePath);
   }, []);
 
+  const loadThumbUrl = useCallback(async (filePath: string): Promise<string | null> => {
+    const b = bridge();
+    if (!b) return null;
+    if (b.thumbUrl) {
+      const t = await b.thumbUrl(filePath);
+      if (t) return t;
+    }
+    return loadImageUrl(filePath);
+  }, [loadImageUrl]);
+
   const hydrateItemAssets = useCallback(async (list: QueueItem[]) => {
     const b = bridge();
     if (!b) return;
     for (const item of list) {
-      const [inStat, thumb, outExists] = await Promise.all([
+      const [inStat, thumb, smallThumb, outExists] = await Promise.all([
         b.stat(item.input),
         loadImageUrl(item.input),
+        loadThumbUrl(item.input),
         item.status === 'done' || item.status === 'skipped' ? b.fileExists(item.output) : Promise.resolve(false),
       ]);
       let outStat = item.outStat;
@@ -216,6 +232,7 @@ export default function App() {
                 ...x,
                 inStat: inStat.width ? inStat : x.inStat,
                 thumb: thumb || x.thumb,
+                smallThumb: smallThumb || x.smallThumb,
                 outStat: outStat || x.outStat,
                 outThumb: outThumb || x.outThumb,
               }
@@ -223,7 +240,7 @@ export default function App() {
         ),
       );
     }
-  }, [loadImageUrl]);
+  }, [loadImageUrl, loadThumbUrl]);
 
   // Load settings, history, persisted queue, and subscribe to IPC events
   useEffect(() => {
@@ -450,7 +467,7 @@ export default function App() {
     if (!b || !hydratedQueueRef.current) return;
     if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
     persistTimerRef.current = window.setTimeout(() => {
-      void b.setQueue(items);
+      void b.setQueue(items.map(({ thumb: _t, smallThumb: _st, outThumb: _ot, ...job }) => job));
     }, 250);
     return () => {
       if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
@@ -504,9 +521,14 @@ export default function App() {
           output: computeJobOutputPath(input, s, null),
           status: 'queued',
         };
-        const [inStat, thumb] = await Promise.all([b.stat(input), loadImageUrl(input)]);
+        const [inStat, thumb, smallThumb] = await Promise.all([
+          b.stat(input),
+          loadImageUrl(input),
+          loadThumbUrl(input),
+        ]);
         item.inStat = inStat;
         item.thumb = thumb || undefined;
+        item.smallThumb = smallThumb || undefined;
         fresh.push(item);
       } finally {
         inFlightAddsRef.current.delete(cmp);
@@ -520,7 +542,7 @@ export default function App() {
       });
       setSelected((cur) => cur || fresh[0].id);
     }
-  }, [loadImageUrl]);
+  }, [loadImageUrl, loadThumbUrl]);
   addPathsRef.current = addPaths;
 
   const runAll = useCallback(async () => {
@@ -570,7 +592,7 @@ export default function App() {
     setRunning(true);
     try {
       await b.runQueue(
-        jobs.map(({ thumb: _t, outThumb: _ot, ...job }) => job),
+        jobs.map(({ thumb: _t, smallThumb: _st, outThumb: _ot, ...job }) => job),
         s,
       );
     } catch (err) {
@@ -695,7 +717,7 @@ export default function App() {
         nameTemplate: s.nameTemplate,
       };
       setRunning(true);
-      const { thumb: _t, outThumb: _ot, ...jobOnly } = target;
+      const { thumb: _t, smallThumb: _st, outThumb: _ot, ...jobOnly } = target;
       try {
         await b.resumeJob({ ...jobOnly, status: 'queued', error: undefined }, s);
       } catch (err) {
@@ -1206,6 +1228,72 @@ export default function App() {
           <div className={itemLocked ? 'opacity-50 pointer-events-none space-y-3' : 'space-y-3'}>
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
+              <span className={labelCls}>Recipes</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSavingRecipe((v) => !v);
+                  setRecipeName('');
+                }}
+                className="text-[9.5px] font-mono text-[#A6A29A] hover:text-[#D97757] cursor-pointer"
+              >
+                {savingRecipe ? 'Cancel' : '+ Save'}
+              </button>
+            </div>
+            {savingRecipe && (
+              <div className="flex gap-1">
+                <input
+                  type="text"
+                  className={fieldCls + ' !py-1 !text-[10.5px]'}
+                  placeholder="Recipe name…"
+                  value={recipeName}
+                  onChange={(e) => setRecipeName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && recipeName.trim()) {
+                      const next = createCustomRecipe(recipeName, activeCfg);
+                      save({ ...settingsRef.current, customRecipes: [...(settingsRef.current.customRecipes || []), next] });
+                      setSavingRecipe(false);
+                      setRecipeName('');
+                      showNotice(`Saved recipe "${next.name}".`);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={!recipeName.trim()}
+                  className={btn + ' !py-1 !px-2 !text-[10px]'}
+                  onClick={() => {
+                    const next = createCustomRecipe(recipeName, activeCfg);
+                    save({ ...settingsRef.current, customRecipes: [...(settingsRef.current.customRecipes || []), next] });
+                    setSavingRecipe(false);
+                    setRecipeName('');
+                    showNotice(`Saved recipe "${next.name}".`);
+                  }}
+                >
+                  Save
+                </button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-1">
+              {[...BUILTIN_RECIPES, ...(settings.customRecipes || [])].map((r: RecipePreset) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  title={r.description}
+                  onClick={() => {
+                    updateCfg(r.patch);
+                    showNotice(`Applied recipe "${r.name}".`);
+                  }}
+                  className="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-[#1A1917] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4] hover:border-[#D97757]/50 cursor-pointer transition-colors"
+                >
+                  {r.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
               <span className={labelCls}>Mode</span>
               {activeMode === 'custom' && (
                 <span className="text-[9.5px] font-mono px-1.5 py-px rounded bg-[#22211E] border border-[#312F2B] text-[#A6A29A]">
@@ -1441,6 +1529,8 @@ export default function App() {
                 <span className="text-[9.5px] text-[#6E6A63]">
                   {[
                     activeEngine === 'onnx' ? 'ONNX' : 'NCNN',
+                    hasPreProcess(activeCfg) ? 'Pre' : null,
+                    hasPostPolish(activeCfg) ? 'Polish' : null,
                     activeCfg.ensembleEnabled && !activeCfg.autoMode ? 'Blend' : null,
                     activeCfg.faceRestore ? 'Face' : null,
                   ]
@@ -1688,6 +1778,88 @@ export default function App() {
                 )}
               </div>
             )}
+          </div>
+
+          <div className="space-y-2 pt-1 border-t border-[#2A2824]/60">
+            <div className={labelCls}>Cleanup & Polish</div>
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(activeCfg.preDeblock)}
+                onChange={(e) => updateCfg({ preDeblock: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#ECEAE4]">JPEG de-block (pre)</span>
+            </label>
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                <span>Denoise (pre)</span>
+                <span className="text-[#ECEAE4]">{clampPct(activeCfg.preDenoise)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={clampPct(activeCfg.preDenoise)}
+                onChange={(e) => updateCfg({ preDenoise: Number(e.target.value) })}
+                className="w-full accent-[#D97757] cursor-pointer"
+              />
+            </div>
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                <span>Deblur (pre)</span>
+                <span className="text-[#ECEAE4]">{clampPct(activeCfg.preDeblur)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={clampPct(activeCfg.preDeblur)}
+                onChange={(e) => updateCfg({ preDeblur: Number(e.target.value) })}
+                className="w-full accent-[#D97757] cursor-pointer"
+              />
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer select-none pt-1">
+              <input
+                type="checkbox"
+                checked={Boolean(activeCfg.postColorMatch)}
+                onChange={(e) => updateCfg({ postColorMatch: e.target.checked })}
+                className="accent-[#D97757] w-3.5 h-3.5"
+              />
+              <span className="text-[11px] text-[#ECEAE4]">Color match original (post)</span>
+            </label>
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                <span>Sharpen (post)</span>
+                <span className="text-[#ECEAE4]">{clampPct(activeCfg.postSharpen)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={clampPct(activeCfg.postSharpen)}
+                onChange={(e) => updateCfg({ postSharpen: Number(e.target.value) })}
+                className="w-full accent-[#D97757] cursor-pointer"
+              />
+            </div>
+            <div className="space-y-0.5">
+              <div className="flex justify-between text-[10px] font-mono text-[#A6A29A]">
+                <span>Film grain (post)</span>
+                <span className="text-[#ECEAE4]">{clampPct(activeCfg.postGrain)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={clampPct(activeCfg.postGrain)}
+                onChange={(e) => updateCfg({ postGrain: Number(e.target.value) })}
+                className="w-full accent-[#D97757] cursor-pointer"
+              />
+            </div>
           </div>
 
           <div>

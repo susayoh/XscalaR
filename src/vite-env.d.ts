@@ -94,6 +94,7 @@ export interface DiskUsageReport {
   onnxModels: DiskCategoryStat;
   faceModels: DiskCategoryStat;
   pasted: DiskCategoryStat;
+  thumbs: DiskCategoryStat;
   temp: DiskCategoryStat;
   totalBytes: number;
 }
@@ -139,6 +140,7 @@ export interface XscalarBridge {
   stat(p: string): Promise<ImageStat>;
   fileExists(p: string): Promise<boolean>;
   mediaUrl?(p: string): Promise<string | null>;
+  thumbUrl?(p: string): Promise<string | null>;
   dataUrl(p: string): Promise<string | null>;
   pasteImage(): Promise<string | null>;
   runQueue(jobs: Job[], settings: Settings): Promise<boolean>;
@@ -159,6 +161,11 @@ export interface XscalarBridge {
     freedBytes: number;
     removedEntries: number;
     skippedProtected?: number;
+    usage: DiskUsageReport;
+  }>;
+  clearThumbCache?(): Promise<{
+    removed: number;
+    freedBytes: number;
     usage: DiskUsageReport;
   }>;
   openUserData?(): Promise<boolean>;

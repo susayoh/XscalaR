@@ -11,6 +11,7 @@ export interface DiskUsageReport {
   onnxModels: DiskCategoryStat;
   faceModels: DiskCategoryStat;
   pasted: DiskCategoryStat;
+  thumbs: DiskCategoryStat;
   temp: DiskCategoryStat;
   totalBytes: number;
 }
@@ -83,14 +84,16 @@ export function measureDiskUsage(params: {
   const onnxModels = dirSizeRecursive(path.join(params.userDataDir, 'models', 'onnx'));
   const faceModels = dirSizeRecursive(path.join(params.userDataDir, 'models', 'face'));
   const pasted = dirSizeRecursive(path.join(params.userDataDir, 'pasted'));
+  const thumbs = dirSizeRecursive(path.join(params.userDataDir, 'thumbs'));
   const temp = measureTempUsage(params.tempDir);
   return {
     engine,
     onnxModels,
     faceModels,
     pasted,
+    thumbs,
     temp,
-    totalBytes: engine.bytes + onnxModels.bytes + faceModels.bytes + pasted.bytes + temp.bytes,
+    totalBytes: engine.bytes + onnxModels.bytes + faceModels.bytes + pasted.bytes + thumbs.bytes + temp.bytes,
   };
 }
 
