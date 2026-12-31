@@ -49,24 +49,30 @@ export async function runPreProcessLocal(
 
   const denoise = clampPct(opts.preDenoise);
   const deblur = clampPct(opts.preDeblur);
+  const meta = await sharp(inputPath, { limitInputPixels: false }).metadata();
+  const rawW = meta.width || 0;
+  const rawH = meta.height || 0;
+  // Swap dims mentally if EXIF orientation rotates 90/270 deg (min dim is unchanged)
+  const minDim = Math.min(rawW, rawH);
+
   let pipeline = sharp(inputPath, { limitInputPixels: false }).rotate();
 
-  // Gentle JPEG 8x8 block smoothing (0.65 preserves slightly more edge clarity than 0.75)
-  if (opts.preDeblock) {
+  // Gentle JPEG 8x8 block smoothing (skip on <3px tiny images where blur kernel is invalid)
+  if (opts.preDeblock && minDim >= 3) {
     pipeline = pipeline.blur(0.65);
   }
-  // Denoise before upscaling so SR doesn't amplify sensor noise
-  if (denoise > 0) {
+  // Denoise before upscaling so SR doesn't amplify sensor noise; guard libvips median window <= minDim
+  if (denoise > 0 && minDim >= 3) {
     if (denoise >= 25) {
-      const medianSize = denoise >= 65 ? 5 : 3;
+      const medianSize = denoise >= 65 && minDim >= 5 ? 5 : 3;
       pipeline = pipeline.median(medianSize);
     } else {
       const sigma = 0.35 + (denoise / 100) * 0.85;
       pipeline = pipeline.blur(sigma);
     }
   }
-  // Subtle edge recovery for soft source photos
-  if (deblur > 0) {
+  // Subtle edge recovery for soft source photos (guard on <3px tiny images)
+  if (deblur > 0 && minDim >= 3) {
     const sigma = 0.7 + (deblur / 100) * 0.75;
     const m2 = 0.4 + (deblur / 100) * 1.4;
     pipeline = pipeline.sharpen({ sigma, m1: 0.4, m2 });
@@ -91,12 +97,17 @@ export async function runPostPolishLocal(params: {
   const sharpenPct = clampPct(polish.postSharpen);
   const grainPct = clampPct(polish.postGrain);
 
+  const srcMeta = await sharp(sourcePath, { limitInputPixels: false }).metadata();
+  const outW = targetSize?.width && targetSize.width > 0 ? targetSize.width : (srcMeta.width || 0);
+  const outH = targetSize?.height && targetSize.height > 0 ? targetSize.height : (srcMeta.height || 0);
+  const minOutDim = Math.min(outW, outH);
+
   let pipeline = sharp(sourcePath, { limitInputPixels: false });
   if (targetSize && targetSize.width > 0 && targetSize.height > 0) {
     pipeline = pipeline.resize(targetSize.width, targetSize.height, { kernel: 'lanczos3' });
   }
 
-  if (sharpenPct > 0) {
+  if (sharpenPct > 0 && minOutDim >= 3) {
     const sigma = 0.65 + (sharpenPct / 100) * 0.9;
     const m2 = 0.35 + (sharpenPct / 100) * 1.6;
     pipeline = pipeline.sharpen({ sigma, m1: 0.3, m2 });
