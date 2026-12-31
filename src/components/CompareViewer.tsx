@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { computeDiffHeatmapRgba, DIFF_GAIN_OPTIONS } from '../lib/diff-map';
+import type { DiffHeatmapStats } from '../lib/diff-map';
 import { computeComparisonExportLayout, formatBytes, sanitizeFilename } from '../lib/engine';
 import type { ImageStat } from '../lib/engine';
 
@@ -41,7 +43,7 @@ interface Rect {
 }
 
 interface ViewerLayout {
-  mode: 'empty' | 'before-only' | 'slider' | 'sbs';
+  mode: 'empty' | 'before-only' | 'slider' | 'sbs' | 'diff';
   beforeRect?: Rect;
   afterRect?: Rect;
   stageRect?: Rect;
@@ -117,28 +119,18 @@ async function preloadAndDetectAlpha(
   if (!src) return null;
   try {
     const img = new Image();
-    img.decoding = 'sync';
+    img.decoding = 'async';
     if (/^https?:/i.test(src)) {
       img.crossOrigin = 'anonymous';
     }
-    img.src = src;
-    if (typeof img.decode === 'function') {
-      try {
-        await img.decode();
-      } catch {
-        if (!img.complete) {
-          await new Promise<void>((resolve, reject) => {
-            img.onload = () => resolve();
-            img.onerror = () => reject(new Error('load failed'));
-          });
-        }
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('load failed'));
+      img.src = src;
+      if (img.complete && img.naturalWidth > 0) {
+        resolve();
       }
-    } else if (!img.complete) {
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error('load failed'));
-      });
-    }
+    });
     const width = img.naturalWidth;
     const height = img.naturalHeight;
     if (width <= 0 || height <= 0) return null;
@@ -225,6 +217,11 @@ export function CompareViewer({
 }: CompareViewerProps) {
   const [split, setSplit] = useState(50);
   const [sideBySide, setSideBySide] = useState(false);
+  const [diffMode, setDiffMode] = useState(false);
+  const [diffGain, setDiffGain] = useState<number>(6);
+  const [diffStats, setDiffStats] = useState<DiffHeatmapStats | null>(null);
+  const [diffVersion, setDiffVersion] = useState(0);
+  const [blinkBefore, setBlinkBefore] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [zenBarVisible, setZenBarVisible] = useState(false);
   const zenHideTimerRef = useRef<number | null>(null);
@@ -309,6 +306,7 @@ export function CompareViewer({
 
   const beforeDecodedRef = useRef<DecodedEntry | null>(null);
   const afterDecodedRef = useRef<DecodedEntry | null>(null);
+  const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeAlphaRef = useRef(false);
   const afterAlphaRef = useRef(false);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
@@ -462,6 +460,61 @@ export function CompareViewer({
   const fitScaleRef = useRef(fitScale);
   fitScaleRef.current = fitScale;
 
+  // Build cached offscreen difference heatmap ONLY when Diff mode is active and image/gain changes
+  useEffect(() => {
+    if (!diffMode || !beforeSrc || !afterSrc) {
+      diffCanvasRef.current = null;
+      setDiffStats(null);
+      return;
+    }
+    const bDec = beforeDecodedRef.current;
+    const aDec = afterDecodedRef.current;
+    if (!bDec || !aDec) return;
+
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(1, aDec.width, aDec.height));
+    const dw = Math.max(1, Math.round(aDec.width * scale));
+    const dh = Math.max(1, Math.round(aDec.height * scale));
+
+    const cb = document.createElement('canvas');
+    cb.width = dw;
+    cb.height = dh;
+    const ctxB = cb.getContext('2d', { willReadFrequently: true });
+    const ca = document.createElement('canvas');
+    ca.width = dw;
+    ca.height = dh;
+    const ctxA = ca.getContext('2d', { willReadFrequently: true });
+    if (!ctxB || !ctxA) return;
+
+    ctxB.imageSmoothingEnabled = true;
+    ctxB.imageSmoothingQuality = 'high';
+    ctxA.imageSmoothingEnabled = true;
+    ctxA.imageSmoothingQuality = 'high';
+    ctxB.drawImage(bDec.source, 0, 0, dw, dh);
+    ctxA.drawImage(aDec.source, 0, 0, dw, dh);
+
+    const imgB = ctxB.getImageData(0, 0, dw, dh);
+    const imgA = ctxA.getImageData(0, 0, dw, dh);
+    const { rgba, stats } = computeDiffHeatmapRgba(imgB.data, imgA.data, diffGain);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = dw;
+    outCanvas.height = dh;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) return;
+    outCtx.putImageData(new ImageData(new Uint8ClampedArray(rgba), dw, dh), 0, 0);
+    diffCanvasRef.current = outCanvas;
+    setDiffStats(stats);
+    setDiffVersion((v) => v + 1);
+  }, [diffMode, diffGain, beforeSrc, afterSrc, beforeNatural, afterNatural]);
+
+  // Turn off diff/blink if afterSrc disappears
+  useEffect(() => {
+    if (!afterSrc) {
+      setDiffMode(false);
+      setBlinkBefore(false);
+    }
+  }, [afterSrc]);
+
   // Exact screen-space rectangles inside containerRef (CSS px)
   const computeLayoutFor = useCallback(
     (curPan: { x: number; y: number }): ViewerLayout => {
@@ -473,6 +526,12 @@ export function CompareViewer({
         const w = baseBeforeW * effectiveZoom;
         const h = baseH * effectiveZoom;
         return { mode: 'before-only', beforeRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
+      }
+
+      if (diffMode) {
+        const w = baseAfterW * effectiveZoom;
+        const h = baseH * effectiveZoom;
+        return { mode: 'diff', stageRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
       }
 
       if (sideBySide) {
@@ -492,7 +551,7 @@ export function CompareViewer({
       const h = baseH * effectiveZoom;
       return { mode: 'slider', stageRect: { x: cx - w / 2, y: cy - h / 2, w, h } };
     },
-    [afterSrc, baseAfterW, baseBeforeW, baseH, beforeSrc, effectiveZoom, sideBySide, viewport.h, viewport.w],
+    [afterSrc, baseAfterW, baseBeforeW, baseH, beforeSrc, diffMode, effectiveZoom, sideBySide, viewport.h, viewport.w],
   );
 
   const layout = computeLayoutFor(pan);
@@ -547,7 +606,15 @@ export function CompareViewer({
         }
         strokeRectCss(curLayout.beforeRect, '#312F2B', 1);
         if (afterDec) {
-          drawCroppedBitmap(ctx, afterDec, curLayout.afterRect, viewport.w, viewport.h, dpr, interactive);
+          drawCroppedBitmap(
+            ctx,
+            blinkBefore && beforeDec ? beforeDec : afterDec,
+            curLayout.afterRect,
+            viewport.w,
+            viewport.h,
+            dpr,
+            interactive,
+          );
         }
         strokeRectCss(curLayout.afterRect, 'rgba(217, 119, 87, 0.55)', 1);
         if (sbsBeforeLabelRef.current) {
@@ -558,18 +625,47 @@ export function CompareViewer({
           sbsAfterLabelRef.current.style.left = `${curLayout.afterRect.x + curLayout.afterRect.w / 2}px`;
           sbsAfterLabelRef.current.style.top = `${Math.max(8, curLayout.afterRect.y - 26)}px`;
         }
+      } else if (curLayout.mode === 'diff' && curLayout.stageRect) {
+        const r = curLayout.stageRect;
+        if (blinkBefore && beforeDec) {
+          drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, interactive);
+        } else if (diffCanvasRef.current) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = !interactive;
+          ctx.drawImage(
+            diffCanvasRef.current,
+            0,
+            0,
+            diffCanvasRef.current.width,
+            diffCanvasRef.current.height,
+            r.x * dpr,
+            r.y * dpr,
+            r.w * dpr,
+            r.h * dpr,
+          );
+          ctx.restore();
+        }
+        strokeRectCss(r, blinkBefore ? 'rgba(236,234,228,0.5)' : 'rgba(212,168,83,0.6)', 1);
+        if (splitHandleRef.current) {
+          splitHandleRef.current.style.opacity = '0';
+          splitHandleRef.current.style.pointerEvents = 'none';
+        }
       } else if (curLayout.mode === 'slider' && curLayout.stageRect) {
         const r = curLayout.stageRect;
         const splitX = r.x + (curSplit / 100) * r.w;
-        if (afterDec) {
-          drawCroppedBitmap(ctx, afterDec, r, viewport.w, viewport.h, dpr, interactive);
-        }
-        if (beforeDec && curSplit > 0) {
-          drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, interactive, splitX);
+        if (blinkBefore && beforeDec) {
+          drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, interactive);
+        } else {
+          if (afterDec) {
+            drawCroppedBitmap(ctx, afterDec, r, viewport.w, viewport.h, dpr, interactive);
+          }
+          if (beforeDec && curSplit > 0) {
+            drawCroppedBitmap(ctx, beforeDec, r, viewport.w, viewport.h, dpr, interactive, splitX);
+          }
         }
         strokeRectCss(r, '#312F2B', 1);
 
-        if (splitX >= -2 && splitX <= viewport.w + 2) {
+        if (!blinkBefore && splitX >= -2 && splitX <= viewport.w + 2) {
           const lineW = Math.max(2, Math.round(2 * dpr));
           const top = Math.max(0, r.y) * dpr;
           const bottom = Math.min(viewport.h, r.y + r.h) * dpr;
@@ -581,7 +677,7 @@ export function CompareViewer({
           }
         }
         if (splitHandleRef.current) {
-          const visible = splitX >= -14 && splitX <= viewport.w + 14;
+          const visible = !blinkBefore && splitX >= -14 && splitX <= viewport.w + 14;
           splitHandleRef.current.style.opacity = visible ? '1' : '0';
           splitHandleRef.current.style.pointerEvents = visible ? 'auto' : 'none';
           splitHandleRef.current.style.left = `${splitX}px`;
@@ -589,7 +685,7 @@ export function CompareViewer({
         }
       }
     },
-    [viewport.h, viewport.w],
+    [blinkBefore, viewport.h, viewport.w],
   );
 
   // Main viewport canvas draw — useLayoutEffect keeps canvas buffer, image, and labels
@@ -597,7 +693,7 @@ export function CompareViewer({
   useLayoutEffect(() => {
     if (isInteractingRef.current) return;
     paintCanvasAndOverlays(layout, split, false);
-  }, [beforeNatural, afterNatural, layout, split, paintCanvasAndOverlays]);
+  }, [beforeNatural, afterNatural, layout, split, diffVersion, blinkBefore, paintCanvasAndOverlays]);
 
   // Instant canvas-based loupe rendering (imperative, zero React re-render per pointermove!)
   const hideLoupe = useCallback(() => {
@@ -818,6 +914,20 @@ export function CompareViewer({
         setLoupeEnabled((v) => !v);
         return;
       }
+      if (e.key.toLowerCase() === 'd' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!afterSrc) return;
+        e.preventDefault();
+        setSideBySide(false);
+        setDiffMode((v) => !v);
+        return;
+      }
+      if ((e.code === 'Space' || e.key.toLowerCase() === 'b') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!afterSrc) return;
+        if (target && target.tagName === 'BUTTON' && e.code === 'Space') return;
+        e.preventDefault();
+        if (!e.repeat) setBlinkBefore(true);
+        return;
+      }
       if (e.key === 'Escape' && loupeEnabled) {
         e.preventDefault();
         e.stopPropagation();
@@ -825,7 +935,7 @@ export function CompareViewer({
         hideLoupe();
         return;
       }
-      if (!afterSrc || sideBySide) return;
+      if (!afterSrc || sideBySide || diffMode) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setSplit((s) => Math.max(0, s - (e.shiftKey ? 10 : 2)));
@@ -834,9 +944,21 @@ export function CompareViewer({
         setSplit((s) => Math.min(100, s + (e.shiftKey ? 10 : 2)));
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.key.toLowerCase() === 'b') {
+        setBlinkBefore(false);
+      }
+    };
+    const onBlur = () => setBlinkBefore(false);
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [afterSrc, beforeSrc, hideLoupe, loupeEnabled, sideBySide]);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [afterSrc, beforeSrc, diffMode, hideLoupe, loupeEnabled, sideBySide]);
 
   const updateSplitFromClientX = useCallback((clientX: number): number | null => {
     const containerRect = containerRef.current?.getBoundingClientRect();
@@ -1131,10 +1253,11 @@ export function CompareViewer({
           Preview
         </span>
         <button
-          className={!sideBySide && afterSrc ? activeBtnCls : btnCls}
+          className={!sideBySide && !diffMode && afterSrc ? activeBtnCls : btnCls}
           disabled={!afterSrc}
           onClick={() => {
             setSideBySide(false);
+            setDiffMode(false);
             setPan({ x: 0, y: 0 });
             setZoomMode('fit');
           }}
@@ -1143,9 +1266,10 @@ export function CompareViewer({
           Slider
         </button>
         <button
-          className={sideBySide && afterSrc ? activeBtnCls : btnCls}
+          className={sideBySide && !diffMode && afterSrc ? activeBtnCls : btnCls}
           disabled={!afterSrc}
           onClick={() => {
+            setDiffMode(false);
             setSideBySide(true);
             setPan({ x: 0, y: 0 });
             setZoomMode('fit');
@@ -1153,6 +1277,28 @@ export function CompareViewer({
           title="Show before and after side by side at identical height"
         >
           Side by side
+        </button>
+        <button
+          className={diffMode && afterSrc ? activeBtnCls : btnCls}
+          disabled={!afterSrc}
+          onClick={() => {
+            setSideBySide(false);
+            setDiffMode((v) => !v);
+          }}
+          title="Amplified difference heatmap showing exactly what changed (D)"
+        >
+          Diff
+        </button>
+        <button
+          className={blinkBefore && afterSrc ? activeBtnCls : btnCls}
+          disabled={!afterSrc}
+          onPointerDown={() => setBlinkBefore(true)}
+          onPointerUp={() => setBlinkBefore(false)}
+          onPointerLeave={() => setBlinkBefore(false)}
+          onPointerCancel={() => setBlinkBefore(false)}
+          title="Hold to flash Original in place (or hold Space / B)"
+        >
+          Blink
         </button>
 
         <div className="w-px h-4 bg-[#2A2824] mx-0.5 shrink-0" />
@@ -1482,7 +1628,53 @@ export function CompareViewer({
             F full view · Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
           </span>
         )}
-        {beforeSrc && afterSrc && !sideBySide && !zenMode && (
+        {blinkBefore && beforeSrc && afterSrc && (
+          <div className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded-full bg-[#141311]/92 border border-[#ECEAE4]/45 text-[10px] font-mono text-[#ECEAE4] shadow-lg flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#ECEAE4]" />
+            Original (release Space / B to return to After)
+          </div>
+        )}
+
+        {diffMode && beforeSrc && afterSrc && !zenMode && (
+          <div className="absolute bottom-2.5 left-2.5 z-20 flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#141311]/92 border border-[#34302A] shadow-xl backdrop-blur-sm">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[#D4A853] font-semibold">
+              Diff
+            </span>
+            <div className="flex items-center gap-1">
+              {DIFF_GAIN_OPTIONS.map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setDiffGain(g)}
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border cursor-pointer transition-colors ${
+                    diffGain === g
+                      ? 'bg-[#D97757]/20 border-[#D97757]/60 text-[#E58A6B]'
+                      : 'bg-[#1D1B18] border-[#2F2C27] text-[#A6A29A] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  {g}x
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 pl-1 border-l border-[#2A2722]">
+              <span className="text-[9px] font-mono text-[#7C776E]">Same</span>
+              <span
+                className="w-16 h-2 rounded-full border border-[#2F2C27]"
+                style={{
+                  background: 'linear-gradient(90deg, #101218 0%, #2B4C7E 25%, #D4A853 55%, #E0714A 80%, #FFF3D6 100%)',
+                }}
+              />
+              <span className="text-[9px] font-mono text-[#E0B96B]">High</span>
+            </div>
+            {diffStats && (
+              <span className="text-[9.5px] font-mono text-[#ECEAE4] pl-1 border-l border-[#2A2722]">
+                avg Δ {diffStats.avgDelta.toFixed(1)} · <span className="text-[#D97757]">{diffStats.changedPct}% changed</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        {beforeSrc && afterSrc && !sideBySide && !diffMode && !zenMode && (
           <>
             <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#141311]/90 border border-[#312F2B] text-[10px] font-mono text-[#ECEAE4]">
               Before
@@ -1491,13 +1683,13 @@ export function CompareViewer({
               After · {scaleLabel}
             </span>
             <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-              F full view · Z loupe · Drag image to pan · Ctrl+scroll / double-click zoom at cursor
+              Hold Space/B blink · D diff · F full · Z loupe · Drag to pan
             </span>
           </>
         )}
-        {beforeSrc && afterSrc && sideBySide && !zenMode && (
+        {beforeSrc && afterSrc && sideBySide && !diffMode && !zenMode && (
           <span className="pointer-events-none absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-[#141311]/85 border border-[#2A2824] text-[10px] font-mono text-[#6E6A63]">
-            F full view · Z loupe · Synced zoom & pan · Double-click zoom at cursor
+            Hold Space/B blink · D diff · F full · Z loupe · Synced zoom & pan
           </span>
         )}
       </div>

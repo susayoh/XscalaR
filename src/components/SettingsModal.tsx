@@ -497,6 +497,8 @@ export function SettingsModal({
                       <span className="text-[#ECEAE4]">Ctrl+,</span><span>Open settings</span>
                       <span className="text-[#ECEAE4]">← / →</span><span>Nudge slider (Shift=10%)</span>
                       <span className="text-[#ECEAE4]">Z</span><span>Toggle loupe</span>
+                      <span className="text-[#ECEAE4]">D</span><span>Difference heatmap</span>
+                      <span className="text-[#ECEAE4]">Space / B</span><span>Hold to blink original</span>
                       <span className="text-[#ECEAE4]">F / F11</span><span>Full view</span>
                       <span className="text-[#ECEAE4]">Double-click</span><span>Zoom / Fit</span>
                       <span className="text-[#ECEAE4]">Esc</span><span>Close modal / loupe</span>

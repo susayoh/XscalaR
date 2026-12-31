@@ -4,6 +4,7 @@ import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import { measureDiskUsage } from '../electron/maintenance';
 import { clearThumbCache, getThumbCacheDir, thumbCacheKey } from '../electron/thumb-cache';
+import { computeDiffHeatmapRgba } from '../src/lib/diff-map';
 import {
   BUILTIN_MODELS,
   getModelGuideEntry,
@@ -176,5 +177,25 @@ describe('major updates', () => {
       expect(entry!.bestFor.length).toBeGreaterThan(3);
       expect(entry!.summary.length).toBeGreaterThan(10);
     }
+  });
+
+  it('computes perceptual difference heatmap stats accurately', () => {
+    const identical = new Uint8Array([100, 120, 140, 255, 50, 60, 70, 255]);
+    const sameRes = computeDiffHeatmapRgba(identical, identical, 6);
+    expect(sameRes.stats.avgDelta).toBe(0);
+    expect(sameRes.stats.changedPct).toBe(0);
+    expect(sameRes.stats.maxDelta).toBe(0);
+    // Unchanged pixels map to cool dark charcoal (R=16, G=18, B=24)
+    expect(Array.from(sameRes.rgba.slice(0, 4))).toEqual([16, 18, 24, 255]);
+
+    const after = new Uint8Array([100, 120, 140, 255, 110, 120, 130, 255]);
+    const diffRes = computeDiffHeatmapRgba(identical, after, 6);
+    expect(diffRes.stats.changedPct).toBe(50);
+    expect(diffRes.stats.avgDelta).toBeGreaterThan(20);
+    expect(diffRes.stats.maxDelta).toBeGreaterThan(50);
+    // Changed pixel is dramatically brighter than unchanged pixel
+    const lumSame = diffRes.rgba[0] + diffRes.rgba[1] + diffRes.rgba[2];
+    const lumDiff = diffRes.rgba[4] + diffRes.rgba[5] + diffRes.rgba[6];
+    expect(lumDiff).toBeGreaterThan(lumSame + 250);
   });
 });
