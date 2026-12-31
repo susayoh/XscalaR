@@ -8,6 +8,7 @@ import {
   BUILTIN_RECIPES,
   createCustomRecipe,
   DEFAULT_SETTINGS,
+  detectUpscaleMode,
   needsPostProcess,
   pickJobConfigOverride,
   resolveJobSettings,
@@ -97,6 +98,16 @@ describe('major updates', () => {
     expect(portrait).toBeDefined();
     expect(portrait!.patch.faceRestore).toBe(true);
     expect(portrait!.patch.postColorMatch).toBe(true);
+
+    // Print 4x switches cleanly into Quality mode on BOTH NCNN and ONNX
+    const print4x = BUILTIN_RECIPES.find((r) => r.name === 'Print 4x')!;
+    const printState = { ...DEFAULT_SETTINGS, ...print4x.patch };
+    expect(detectUpscaleMode(printState, 'ncnn')).toBe('quality');
+    expect(detectUpscaleMode(printState, 'onnx')).toBe('quality');
+
+    // Every Fast-based built-in recipe cleanly reports Fast mode on its target engine
+    expect(detectUpscaleMode({ ...DEFAULT_SETTINGS, ...portrait!.patch }, 'onnx')).toBe('fast');
+    expect(detectUpscaleMode({ ...DEFAULT_SETTINGS, ...BUILTIN_RECIPES.find((r) => r.name === 'Anime')!.patch }, 'ncnn')).toBe('fast');
 
     const custom = createCustomRecipe('My Warm Portrait', {
       ...DEFAULT_SETTINGS,

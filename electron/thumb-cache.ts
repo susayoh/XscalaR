@@ -4,6 +4,8 @@ import * as path from 'path';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const sharp = require('sharp');
+// Release file handles immediately on Windows so Clear thumbs and deletes always succeed
+sharp.cache(false);
 
 const THUMB_SIZE = 96;
 const inFlight = new Map<string, Promise<string | null>>();

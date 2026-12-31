@@ -438,7 +438,7 @@ function saveManifest(dir: string, manifest: TileManifest) {
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 }
 
-function stitchPassTiles(
+async function stitchPassTiles(
   tiles: TileSpec[],
   tilePaths: string[],
   outW: number,
@@ -447,7 +447,7 @@ function stitchPassTiles(
   srcImg: Electron.NativeImage,
   outBuf: Buffer,
   blendMode: 'replace' | 'shifted-half',
-): { metrics: TileAuditMetric[] } {
+): Promise<{ metrics: TileAuditMetric[] }> {
   const metrics: TileAuditMetric[] = [];
 
   for (let i = 0; i < tiles.length; i++) {
@@ -548,6 +548,8 @@ function stitchPassTiles(
         }
       }
     }
+    // Yield between tiles so UI clicks, Pause/Cancel, and window repaints stay responsive
+    await new Promise<void>((r) => setImmediate(r));
   }
 
   return { metrics };
@@ -879,7 +881,7 @@ export async function upscaleWithOverlappedTiles(
 
     // Stitch Pass 1 & run post-stitch sharpness (Laplacian variance) + overlap disagreement audit
     let stitchedBgra = Buffer.alloc(outW * outH * 4);
-    let audit = stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
+    let audit = await stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
     let flags = auditTileSharpness(audit.metrics);
 
     if (flags.length > 0) {
@@ -950,7 +952,7 @@ export async function upscaleWithOverlappedTiles(
       if (rerunTiles.length > 0) {
         log(`Restitching after re-running ${rerunTiles.length} flagged tile(s) and rechecking sharpness…`);
         stitchedBgra = Buffer.alloc(outW * outH * 4);
-        audit = stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
+        audit = await stitchPassTiles(tiles, tilePaths, outW, outH, engineScale, srcImg, stitchedBgra, 'replace');
         flags = auditTileSharpness(audit.metrics);
         log(`Recheck complete: ${flags.length === 0 ? 'all tiles clean' : `${flags.length} tile(s) still flagged (${flags.map((f) => `#${f.index + 1}`).join(', ')})`}`);
       }
@@ -961,7 +963,7 @@ export async function upscaleWithOverlappedTiles(
       log(`Running shifted Pass 2 (${shiftedTiles.length} tiles, un-split batch)…`);
       const shiftedPaths = shiftedTiles.map((_t, idx) => path.join(tmpDir, `s-out-${idx}.png`));
       await runBatchForTiles(shiftedTiles, shiftedPaths, 's', tiles.length, false);
-      stitchPassTiles(shiftedTiles, shiftedPaths, outW, outH, engineScale, srcImg, stitchedBgra, 'shifted-half');
+      await stitchPassTiles(shiftedTiles, shiftedPaths, outW, outH, engineScale, srcImg, stitchedBgra, 'shifted-half');
     }
 
     const finalStats = computePixelStats(stitchedBgra, 'bgra');

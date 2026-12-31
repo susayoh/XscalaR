@@ -1,21 +1,59 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import {
-  applyColorMatchRgba,
-  applyFilmGrainRgba,
-  clampPct,
-  computeChannelStats,
-  hasPostPolish,
-  hasPreProcess,
-} from '../src/lib/image-ops';
+import { Worker } from 'worker_threads';
+import { hasPreProcess } from '../src/lib/image-ops';
 import type { PostPolishOptions, PreProcessOptions } from '../src/lib/image-ops';
+import type { ImageOpsRes } from './image-ops-worker';
+import { runPostPolishLocal, runPreProcessLocal } from './image-ops-worker';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const sharp = require('sharp');
+type PendingCall = {
+  resolve: (didWork: boolean) => void;
+  reject: (err: Error) => void;
+};
+
+let worker: Worker | null = null;
+let nextId = 1;
+const pending = new Map<number, PendingCall>();
+
+function resolveWorkerScript(): string | null {
+  const candidate = path.join(__dirname, 'image-ops-worker.js');
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function getWorker(): Worker | null {
+  if (worker) return worker;
+  const script = resolveWorkerScript();
+  if (!script) return null;
+  try {
+    const w = new Worker(script);
+    w.unref();
+    w.on('message', (msg: ImageOpsRes) => {
+      const p = pending.get(msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.ok) p.resolve(msg.didWork);
+      else p.reject(new Error(msg.error));
+    });
+    w.on('error', (err) => {
+      for (const [, p] of pending) p.reject(err instanceof Error ? err : new Error(String(err)));
+      pending.clear();
+      worker = null;
+    });
+    w.on('exit', () => {
+      for (const [, p] of pending) p.reject(new Error('Image ops worker exited'));
+      pending.clear();
+      worker = null;
+    });
+    worker = w;
+    return w;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Runs optional CPU pre-processing (JPEG de-block, gentle denoise, light deblur)
- * before handing the image to NCNN or ONNX, preventing models from amplifying noise.
+ * Runs optional CPU pre-processing (JPEG de-block, denoise, light deblur) off the main thread
+ * in a dedicated worker_threads worker so Electron UI stays completely responsive.
  */
 export async function applyPreProcessFile(
   inputPath: string,
@@ -23,40 +61,18 @@ export async function applyPreProcessFile(
   opts: PreProcessOptions,
 ): Promise<boolean> {
   if (!hasPreProcess(opts)) return false;
-
-  const denoise = clampPct(opts.preDenoise);
-  const deblur = clampPct(opts.preDeblur);
-  let pipeline = sharp(inputPath, { limitInputPixels: false }).rotate();
-
-  // Gentle JPEG block smoothing
-  if (opts.preDeblock) {
-    pipeline = pipeline.blur(0.75);
-  }
-  // Denoise before upscaling so SR doesn't turn sensor noise into sharp artifacts
-  if (denoise > 0) {
-    const medianSize = denoise >= 60 ? 5 : 3;
-    if (denoise >= 25) {
-      pipeline = pipeline.median(medianSize);
-    } else {
-      const sigma = 0.35 + (denoise / 100) * 0.9;
-      pipeline = pipeline.blur(sigma);
-    }
-  }
-  // Light deblur / edge recovery for soft source photos
-  if (deblur > 0) {
-    const sigma = 0.7 + (deblur / 100) * 0.8;
-    const m2 = 0.4 + (deblur / 100) * 1.4;
-    pipeline = pipeline.sharpen({ sigma, m1: 0.4, m2 });
-  }
-
-  fs.mkdirSync(path.dirname(outputPngPath), { recursive: true });
-  await pipeline.png({ compressionLevel: 3 }).toFile(outputPngPath);
-  return true;
+  const w = getWorker();
+  if (!w) return runPreProcessLocal(inputPath, outputPngPath, opts);
+  const id = nextId++;
+  return new Promise<boolean>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    w.postMessage({ id, op: 'pre', inputPath, outputPngPath, opts });
+  });
 }
 
 /**
- * Applies optional post-polish (color match back to input, subtle sharpen, natural film grain)
- * onto an in-memory sharp image and writes the encoded output file.
+ * Applies optional resize + post-polish (color match back to input, sharpen, natural film grain)
+ * off the main thread in a dedicated worker_threads worker.
  */
 export async function writePostPolishedFile(params: {
   sourcePath: string;
@@ -67,55 +83,24 @@ export async function writePostPolishedFile(params: {
   targetSize?: { width: number; height: number };
   polish: PostPolishOptions;
 }): Promise<void> {
-  const { sourcePath, referenceInputPath, outPath, format, jpgQuality, targetSize, polish } = params;
-  const doColorMatch = Boolean(polish.postColorMatch && referenceInputPath && fs.existsSync(referenceInputPath));
-  const sharpenPct = clampPct(polish.postSharpen);
-  const grainPct = clampPct(polish.postGrain);
-
-  let pipeline = sharp(sourcePath, { limitInputPixels: false });
-  if (targetSize && targetSize.width > 0 && targetSize.height > 0) {
-    pipeline = pipeline.resize(targetSize.width, targetSize.height, { kernel: 'lanczos3' });
+  const w = getWorker();
+  if (!w) {
+    await runPostPolishLocal(params);
+    return;
   }
+  const id = nextId++;
+  await new Promise<boolean>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    w.postMessage({ id, op: 'post', ...params });
+  });
+}
 
-  if (sharpenPct > 0) {
-    const sigma = 0.65 + (sharpenPct / 100) * 0.9;
-    const m2 = 0.35 + (sharpenPct / 100) * 1.6;
-    pipeline = pipeline.sharpen({ sigma, m1: 0.3, m2 });
+export function shutdownImageOpsWorker(): void {
+  if (worker) {
+    const w = worker;
+    worker = null;
+    void w.terminate();
   }
-
-  // Raw pixel operations (color match and/or film grain)
-  if ((doColorMatch || grainPct > 0) && hasPostPolish(polish)) {
-    const { data, info } = await pipeline.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-
-    if (doColorMatch && referenceInputPath) {
-      const refSample = await sharp(referenceInputPath, { limitInputPixels: false })
-        .rotate()
-        .resize(256, 256, { fit: 'inside' })
-        .ensureAlpha()
-        .raw()
-        .toBuffer();
-      const outSample = await sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } })
-        .resize(256, 256, { fit: 'inside' })
-        .raw()
-        .toBuffer();
-      const refStats = computeChannelStats(refSample);
-      const outStats = computeChannelStats(outSample);
-      applyColorMatchRgba(data, refStats, outStats, 0.85);
-    }
-
-    if (grainPct > 0) {
-      applyFilmGrainRgba(data, grainPct);
-    }
-
-    pipeline = sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } });
-  }
-
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  if (format === 'jpg') {
-    await pipeline.flatten({ background: { r: 0, g: 0, b: 0 } }).jpeg({ quality: jpgQuality, mozjpeg: false }).toFile(outPath);
-  } else if (format === 'webp') {
-    await pipeline.webp({ quality: 92 }).toFile(outPath);
-  } else {
-    await pipeline.png({ compressionLevel: 6 }).toFile(outPath);
-  }
+  for (const [, p] of pending) p.reject(new Error('Image ops worker terminated'));
+  pending.clear();
 }

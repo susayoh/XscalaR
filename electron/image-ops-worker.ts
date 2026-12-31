@@ -1,0 +1,162 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { parentPort } from 'worker_threads';
+import {
+  applyColorMatchRgba,
+  applyFilmGrainRgba,
+  clampPct,
+  computeChannelStats,
+  hasPostPolish,
+  hasPreProcess,
+} from '../src/lib/image-ops';
+import type { PostPolishOptions, PreProcessOptions } from '../src/lib/image-ops';
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const sharp = require('sharp');
+// Avoid libvips keeping file handles open on Windows temp/output files
+sharp.cache(false);
+
+export type ImageOpsReq =
+  | {
+      id: number;
+      op: 'pre';
+      inputPath: string;
+      outputPngPath: string;
+      opts: PreProcessOptions;
+    }
+  | {
+      id: number;
+      op: 'post';
+      sourcePath: string;
+      referenceInputPath?: string;
+      outPath: string;
+      format: 'png' | 'jpg' | 'webp';
+      jpgQuality: number;
+      targetSize?: { width: number; height: number };
+      polish: PostPolishOptions;
+    };
+
+export type ImageOpsRes =
+  | { id: number; ok: true; didWork: boolean }
+  | { id: number; ok: false; error: string };
+
+export async function runPreProcessLocal(
+  inputPath: string,
+  outputPngPath: string,
+  opts: PreProcessOptions,
+): Promise<boolean> {
+  if (!hasPreProcess(opts)) return false;
+
+  const denoise = clampPct(opts.preDenoise);
+  const deblur = clampPct(opts.preDeblur);
+  let pipeline = sharp(inputPath, { limitInputPixels: false }).rotate();
+
+  // Gentle JPEG 8x8 block smoothing (0.65 preserves slightly more edge clarity than 0.75)
+  if (opts.preDeblock) {
+    pipeline = pipeline.blur(0.65);
+  }
+  // Denoise before upscaling so SR doesn't amplify sensor noise
+  if (denoise > 0) {
+    if (denoise >= 25) {
+      const medianSize = denoise >= 65 ? 5 : 3;
+      pipeline = pipeline.median(medianSize);
+    } else {
+      const sigma = 0.35 + (denoise / 100) * 0.85;
+      pipeline = pipeline.blur(sigma);
+    }
+  }
+  // Subtle edge recovery for soft source photos
+  if (deblur > 0) {
+    const sigma = 0.7 + (deblur / 100) * 0.75;
+    const m2 = 0.4 + (deblur / 100) * 1.4;
+    pipeline = pipeline.sharpen({ sigma, m1: 0.4, m2 });
+  }
+
+  fs.mkdirSync(path.dirname(outputPngPath), { recursive: true });
+  await pipeline.png({ compressionLevel: 3 }).toFile(outputPngPath);
+  return true;
+}
+
+export async function runPostPolishLocal(params: {
+  sourcePath: string;
+  referenceInputPath?: string;
+  outPath: string;
+  format: 'png' | 'jpg' | 'webp';
+  jpgQuality: number;
+  targetSize?: { width: number; height: number };
+  polish: PostPolishOptions;
+}): Promise<void> {
+  const { sourcePath, referenceInputPath, outPath, format, jpgQuality, targetSize, polish } = params;
+  const doColorMatch = Boolean(polish.postColorMatch && referenceInputPath && fs.existsSync(referenceInputPath));
+  const sharpenPct = clampPct(polish.postSharpen);
+  const grainPct = clampPct(polish.postGrain);
+
+  let pipeline = sharp(sourcePath, { limitInputPixels: false });
+  if (targetSize && targetSize.width > 0 && targetSize.height > 0) {
+    pipeline = pipeline.resize(targetSize.width, targetSize.height, { kernel: 'lanczos3' });
+  }
+
+  if (sharpenPct > 0) {
+    const sigma = 0.65 + (sharpenPct / 100) * 0.9;
+    const m2 = 0.35 + (sharpenPct / 100) * 1.6;
+    pipeline = pipeline.sharpen({ sigma, m1: 0.3, m2 });
+  }
+
+  if ((doColorMatch || grainPct > 0) && hasPostPolish(polish)) {
+    const { data, info } = await pipeline.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+
+    if (doColorMatch && referenceInputPath) {
+      const refSample = await sharp(referenceInputPath, { limitInputPixels: false })
+        .rotate()
+        .resize(256, 256, { fit: 'inside' })
+        .ensureAlpha()
+        .raw()
+        .toBuffer();
+      const outSample = await sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } })
+        .resize(256, 256, { fit: 'inside' })
+        .raw()
+        .toBuffer();
+      const refStats = computeChannelStats(refSample);
+      const outStats = computeChannelStats(outSample);
+      applyColorMatchRgba(data, refStats, outStats, 0.85);
+    }
+
+    if (grainPct > 0) {
+      applyFilmGrainRgba(data, grainPct);
+    }
+
+    pipeline = sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } });
+  }
+
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  if (format === 'jpg') {
+    await pipeline.flatten({ background: { r: 0, g: 0, b: 0 } }).jpeg({ quality: jpgQuality, mozjpeg: false }).toFile(outPath);
+  } else if (format === 'webp') {
+    await pipeline.webp({ quality: 92 }).toFile(outPath);
+  } else {
+    await pipeline.png({ compressionLevel: 6 }).toFile(outPath);
+  }
+}
+
+if (parentPort) {
+  const port = parentPort;
+  port.on('message', (req: ImageOpsReq) => {
+    void (async () => {
+      try {
+        if (req.op === 'pre') {
+          const didWork = await runPreProcessLocal(req.inputPath, req.outputPngPath, req.opts);
+          port.postMessage({ id: req.id, ok: true, didWork } satisfies ImageOpsRes);
+        } else {
+          await runPostPolishLocal(req);
+          port.postMessage({ id: req.id, ok: true, didWork: true } satisfies ImageOpsRes);
+        }
+      } catch (err) {
+        port.postMessage({
+          id: req.id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        } satisfies ImageOpsRes);
+      }
+    })();
+  });
+}

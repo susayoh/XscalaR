@@ -64,7 +64,7 @@ import {
   validateImageFile,
 } from './tiler';
 import { hasPostPolish, hasPreProcess } from '../src/lib/image-ops';
-import { applyPreProcessFile, writePostPolishedFile } from './image-ops';
+import { applyPreProcessFile, shutdownImageOpsWorker, writePostPolishedFile } from './image-ops';
 import { clearThumbCache, getOrCreateThumbnailPath } from './thumb-cache';
 import { getImagePixelStatsAsync, shutdownVerifyWorker, validateImageFileAsync } from './verify-runner';
 
@@ -889,11 +889,39 @@ async function executeWithOptionalEnsemble(
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-auto-'));
     const basePath = path.join(tmpDir, 'base.png');
     const detailPath = path.join(tmpDir, 'detail.png');
-    const passSettings: Settings = { ...jobSettings, autoMode: false, ensembleEnabled: false, format: 'png' };
+    const prePath = path.join(tmpDir, 'pre.png');
+    const blendedPath = path.join(tmpDir, 'blended.png');
+    // Run pre-process ONCE before both passes, and post-polish ONCE after blending
+    const doAutoPre = hasPreProcess(jobSettings);
+    const doAutoPost = hasPostPolish(jobSettings);
+    let passInput = job.input;
+    if (doAutoPre) {
+      const didPre = await applyPreProcessFile(job.input, prePath, {
+        preDenoise: jobSettings.preDenoise || 0,
+        preDeblock: Boolean(jobSettings.preDeblock),
+        preDeblur: jobSettings.preDeblur || 0,
+      });
+      if (didPre) {
+        passInput = prePath;
+        callbacks.onLog('AUTO pre-processing once for both passes…');
+      }
+    }
+    const passSettings: Settings = {
+      ...jobSettings,
+      autoMode: false,
+      ensembleEnabled: false,
+      format: 'png',
+      preDenoise: 0,
+      preDeblock: false,
+      preDeblur: 0,
+      postColorMatch: false,
+      postSharpen: 0,
+      postGrain: 0,
+    };
 
     try {
       const resA = await executeModelTarget(
-        { ...job, output: basePath },
+        { ...job, input: passInput, output: basePath },
         { modelId: plan.primaryModel },
         passSettings,
         undefined,
@@ -911,7 +939,7 @@ async function executeWithOptionalEnsemble(
       let secondInputPath = basePath;
       if (!sameModel) {
         resB = await executeModelTarget(
-          { ...job, output: detailPath },
+          { ...job, input: passInput, output: detailPath },
           { modelId: plan.secondaryModel },
           passSettings,
           undefined,
@@ -930,12 +958,27 @@ async function executeWithOptionalEnsemble(
         inputPath: job.input,
         basePath,
         detailPath: secondInputPath,
-        outPath: job.output,
+        outPath: doAutoPost ? blendedPath : job.output,
         plan,
-        format: jobSettings.format,
+        format: doAutoPost ? 'png' : jobSettings.format,
         jpgQuality: jobSettings.jpgQuality,
         onLog: callbacks.onLog,
       });
+      if (doAutoPost) {
+        callbacks.onLog('AUTO applying post-polish once to blended output…');
+        await writePostPolishedFile({
+          sourcePath: blendedPath,
+          referenceInputPath: job.input,
+          outPath: job.output,
+          format: jobSettings.format,
+          jpgQuality: clampJpgQuality(jobSettings.jpgQuality),
+          polish: {
+            postColorMatch: Boolean(jobSettings.postColorMatch),
+            postSharpen: jobSettings.postSharpen || 0,
+            postGrain: jobSettings.postGrain || 0,
+          },
+        });
+      }
       await validateImageFileAsync(job.output, await getImagePixelStatsAsync(job.input, getImagePixelStats), undefined, validateImageFile);
       callbacks.onProgress(100);
 
@@ -972,15 +1015,40 @@ async function executeWithOptionalEnsemble(
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xscalar-ensemble-'));
   const passAPath = path.join(tmpDir, 'passA.png');
   const passBPath = path.join(tmpDir, 'passB.png');
-  const passSettings: Settings = { ...jobSettings, format: 'png' };
+  const prePath = path.join(tmpDir, 'pre.png');
+  const blendedPath = path.join(tmpDir, 'blended.png');
+  const doEnsPre = hasPreProcess(jobSettings);
+  const doEnsPost = hasPostPolish(jobSettings);
+  let passInput = job.input;
+  const passSettings: Settings = {
+    ...jobSettings,
+    format: 'png',
+    preDenoise: 0,
+    preDeblock: false,
+    preDeblur: 0,
+    postColorMatch: false,
+    postSharpen: 0,
+    postGrain: 0,
+  };
 
   try {
+    if (doEnsPre) {
+      const didPre = await applyPreProcessFile(job.input, prePath, {
+        preDenoise: jobSettings.preDenoise || 0,
+        preDeblock: Boolean(jobSettings.preDeblock),
+        preDeblur: jobSettings.preDeblur || 0,
+      });
+      if (didPre) {
+        passInput = prePath;
+        callbacks.onLog('Ensemble pre-processing once for both passes…');
+      }
+    }
     callbacks.onLog(
       `Ensemble blend: ${pctA}% ${jobSettings.model} + ${pctB}% ${jobSettings.ensembleSecondaryModel}`,
     );
     callbacks.onLog(`[Ensemble 1/2] Running ${jobSettings.model}…`);
     const resA = await executeModelTarget(
-      { ...job, output: passAPath },
+      { ...job, input: passInput, output: passAPath },
       { modelId: jobSettings.model, weight: primaryWeight },
       passSettings,
       undefined,
@@ -997,7 +1065,7 @@ async function executeWithOptionalEnsemble(
 
     callbacks.onLog(`[Ensemble 2/2] Running ${jobSettings.ensembleSecondaryModel}…`);
     const resB = await executeModelTarget(
-      { ...job, output: passBPath },
+      { ...job, input: passInput, output: passBPath },
       { modelId: jobSettings.ensembleSecondaryModel, weight: 1 - primaryWeight },
       passSettings,
       undefined,
@@ -1011,7 +1079,29 @@ async function executeWithOptionalEnsemble(
     if (callbacks.isCancelled()) throw new Error('cancelled');
 
     callbacks.onLog(`Blending ${pctA}% / ${pctB}% → ${job.output}`);
-    await blendImageFiles(passAPath, passBPath, job.output, primaryWeight, jobSettings.format, jobSettings.jpgQuality);
+    await blendImageFiles(
+      passAPath,
+      passBPath,
+      doEnsPost ? blendedPath : job.output,
+      primaryWeight,
+      doEnsPost ? 'png' : jobSettings.format,
+      jobSettings.jpgQuality,
+    );
+    if (doEnsPost) {
+      callbacks.onLog('Ensemble applying post-polish once to blended output…');
+      await writePostPolishedFile({
+        sourcePath: blendedPath,
+        referenceInputPath: job.input,
+        outPath: job.output,
+        format: jobSettings.format,
+        jpgQuality: clampJpgQuality(jobSettings.jpgQuality),
+        polish: {
+          postColorMatch: Boolean(jobSettings.postColorMatch),
+          postSharpen: jobSettings.postSharpen || 0,
+          postGrain: jobSettings.postGrain || 0,
+        },
+      });
+    }
     await validateImageFileAsync(job.output, await getImagePixelStatsAsync(job.input, getImagePixelStats), undefined, validateImageFile);
     callbacks.onProgress(100);
 
@@ -2050,6 +2140,7 @@ app.on('before-quit', () => {
   current?.kill();
   if (currentWorker) void currentWorker.terminate();
   shutdownVerifyWorker();
+  shutdownImageOpsWorker();
 });
 
 app.on('window-all-closed', () => {

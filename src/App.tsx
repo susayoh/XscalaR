@@ -17,6 +17,7 @@ import {
   getUpscaleModePatch,
   hasJobConfigOverride,
   isEnsembleActive,
+  isRecipeActive,
   normalizeThreads,
   pickJobConfigOverride,
   removeCompleted,
@@ -1275,20 +1276,27 @@ export default function App() {
               </div>
             )}
             <div className="flex flex-wrap gap-1">
-              {[...BUILTIN_RECIPES, ...(settings.customRecipes || [])].map((r: RecipePreset) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  title={r.description}
-                  onClick={() => {
-                    updateCfg(r.patch);
-                    showNotice(`Applied recipe "${r.name}".`);
-                  }}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-[#1A1917] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4] hover:border-[#D97757]/50 cursor-pointer transition-colors"
-                >
-                  {r.name}
-                </button>
-              ))}
+              {[...BUILTIN_RECIPES, ...(settings.customRecipes || [])].map((r: RecipePreset) => {
+                const active = isRecipeActive(r, activeCfg);
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    title={r.description}
+                    onClick={() => {
+                      updateCfg(r.patch);
+                      showNotice(`Applied recipe "${r.name}".`);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#D97757]/15 border-[#D97757]/60 text-[#D97757] font-semibold'
+                        : 'bg-[#1A1917] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4] hover:border-[#D97757]/50'
+                    }`}
+                  >
+                    {r.name}
+                  </button>
+                );
+              })}
             </div>
           </div>
 

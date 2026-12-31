@@ -1,6 +1,6 @@
 import type { QualityScorecard } from './auto-mode';
 import type { FaceRestoreModelId } from './face-restore';
-import { clampPct, hasPostPolish } from './image-ops';
+import { clampPct, hasPostPolish, hasPreProcess } from './image-ops';
 import { engineForModel, ONNX_PRESETS, resolveModel } from './models';
 import type { EngineKind, ModelSpec, OnnxProvider } from './models';
 
@@ -336,7 +336,11 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       autoMode: false,
       qualityMode: false,
       tta: false,
+      shiftedPass: false,
+      ensembleEnabled: false,
       model: '4xPurePhoto-RealPLSKR',
+      onnxTileSize: ONNX_PRESETS.fast.tileSize,
+      onnxOverlap: ONNX_PRESETS.fast.overlap,
       faceRestore: true,
       faceRestoreModel: 'gfpgan-1.4',
       faceRestoreStrength: 0.6,
@@ -357,7 +361,11 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       autoMode: false,
       qualityMode: false,
       tta: false,
+      shiftedPass: false,
+      ensembleEnabled: false,
       model: 'realesrgan-x4plus',
+      overlappedTiling: true,
+      tileOverlap: FAST_MODE_PRESET.tileOverlap,
       faceRestore: false,
       preDenoise: 25,
       preDeblock: false,
@@ -376,7 +384,11 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       autoMode: false,
       qualityMode: false,
       tta: false,
+      shiftedPass: false,
+      ensembleEnabled: false,
       model: '4xNomos8kSC',
+      overlappedTiling: true,
+      tileOverlap: FAST_MODE_PRESET.tileOverlap,
       faceRestore: false,
       preDenoise: 30,
       preDeblock: true,
@@ -395,7 +407,11 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       autoMode: false,
       qualityMode: false,
       tta: false,
+      shiftedPass: false,
+      ensembleEnabled: false,
       model: 'realesrgan-x4plus-anime',
+      overlappedTiling: true,
+      tileOverlap: FAST_MODE_PRESET.tileOverlap,
       scale: 4,
       postDownscale: false,
       faceRestore: false,
@@ -416,10 +432,14 @@ export const BUILTIN_RECIPES: readonly RecipePreset[] = [
       autoMode: false,
       qualityMode: true,
       overlappedTiling: true,
-      tileOverlap: 64,
-      tileSize: 256,
-      threads: '1:1:1',
-      tta: true,
+      tileOverlap: QUALITY_MODE_PRESET.tileOverlap,
+      tileSize: QUALITY_MODE_PRESET.tileSize,
+      threads: QUALITY_MODE_PRESET.threads,
+      tta: QUALITY_MODE_PRESET.tta,
+      shiftedPass: false,
+      ensembleEnabled: false,
+      onnxTileSize: ONNX_PRESETS.quality.tileSize,
+      onnxOverlap: ONNX_PRESETS.quality.overlap,
       scale: 4,
       postDownscale: false,
       format: 'png',
@@ -439,6 +459,12 @@ export function createCustomRecipe(name: string, settings: Settings, id?: string
     builtin: false,
     patch: pickJobConfigOverride(settings),
   };
+}
+
+export function isRecipeActive(recipe: RecipePreset, settings: Settings): boolean {
+  const entries = Object.entries(recipe.patch) as [keyof JobConfigOverride, unknown][];
+  if (!entries.length) return false;
+  return entries.every(([k, v]) => settings[k] === v);
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -1267,6 +1293,13 @@ export function estimateJobDuration(
 
   if (settings.faceRestore) {
     seconds += 2.8;
+  }
+  const mp = Math.max(0.05, (width * height) / 1_000_000);
+  if (hasPreProcess(settings)) {
+    seconds += 0.8 + mp * 0.45;
+  }
+  if (hasPostPolish(settings)) {
+    seconds += 0.9 + mp * (settings.postColorMatch || settings.postGrain > 0 ? 0.65 : 0.25);
   }
 
   const rounded = Math.max(2, Math.round(seconds));

@@ -6,6 +6,8 @@ import type { PixelStats } from '../src/lib/engine';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const sharp = require('sharp');
+// Avoid libvips keeping file handles open on Windows temp/output files
+sharp.cache(false);
 
 type VerifyReq =
   | { id: number; op: 'stats'; filePath: string }
