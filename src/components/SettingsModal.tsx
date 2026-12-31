@@ -19,7 +19,7 @@ import {
   UPSCALE_MODE_INFO,
 } from '../lib/engine';
 import type { Density, Format, Settings } from '../lib/engine';
-import { clampPct } from '../lib/image-ops';
+import { clampPct, detectFinishPreset, FINISH_PRESETS } from '../lib/image-ops';
 import {
   ALL_FACE_MODELS,
   clampCodeformerFidelity,
@@ -141,6 +141,7 @@ export function SettingsModal({
   const [cleaningTemp, setCleaningTemp] = useState(false);
   const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
   const [newRecipeName, setNewRecipeName] = useState('');
+  const [polishOpen, setPolishOpen] = useState(false);
 
   const refreshDiskUsage = async () => {
     const res = await window.xscalar?.getDiskUsage?.();
@@ -1063,8 +1064,39 @@ export function SettingsModal({
                 </section>
 
                 <section className={sectionCard}>
-                  <span className={sectionTitle}>Pre-Process Cleanup & Post-Polish</span>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="flex items-center justify-between">
+                    <span className={sectionTitle}>Finish (Cleanup & Polish)</span>
+                    {detectFinishPreset(settings) === 'custom' && (
+                      <span className="text-[9.5px] font-mono px-1.5 py-px rounded bg-[#141311] border border-[#2A2824] text-[#A6A29A]">
+                        Custom
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {FINISH_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onSave({ ...settings, ...p.patch })}
+                        className={`${pillBase} ${detectFinishPreset(settings) === p.id ? pillActive : pillIdle}`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10.5px] text-[#8D887F]">
+                    {FINISH_PRESETS.find((p) => p.id === detectFinishPreset(settings))?.summary ||
+                      'Custom sliders active. Click a Finish preset above to reset.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPolishOpen((v) => !v)}
+                    className="text-[10.5px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer pt-0.5"
+                  >
+                    {polishOpen ? '▾' : '▸'} Fine-tune sliders
+                  </button>
+                  {polishOpen && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#2A2824]/60">
                     <div className="space-y-2.5">
                       <label className="flex items-center gap-2 cursor-pointer select-none">
                         <input
@@ -1149,6 +1181,7 @@ export function SettingsModal({
                       </div>
                     </div>
                   </div>
+                  )}
                 </section>
 
                 <section className={sectionCard}>

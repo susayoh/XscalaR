@@ -28,6 +28,72 @@ export function hasPostPolish(opts: Partial<PostPolishOptions>): boolean {
   return Boolean(opts.postColorMatch) || clampPct(opts.postSharpen) > 0 || clampPct(opts.postGrain) > 0;
 }
 
+export type FinishPresetId = 'none' | 'natural' | 'crisp' | 'restore' | 'film';
+
+export interface FinishPreset {
+  id: FinishPresetId;
+  label: string;
+  summary: string;
+  patch: PreProcessOptions & PostPolishOptions;
+}
+
+export const FINISH_PRESETS: readonly FinishPreset[] = [
+  {
+    id: 'none',
+    label: 'None',
+    summary: 'Raw model output with no extra cleanup or polish.',
+    patch: { preDenoise: 0, preDeblock: false, preDeblur: 0, postColorMatch: false, postSharpen: 0, postGrain: 0 },
+  },
+  {
+    id: 'natural',
+    label: 'Natural',
+    summary: 'Keeps original colors with light grain so skin doesn’t look plastic.',
+    patch: { preDenoise: 0, preDeblock: false, preDeblur: 0, postColorMatch: true, postSharpen: 0, postGrain: 12 },
+  },
+  {
+    id: 'crisp',
+    label: 'Crisp',
+    summary: 'Keeps original colors and adds gentle edge sharpness.',
+    patch: { preDenoise: 0, preDeblock: false, preDeblur: 0, postColorMatch: true, postSharpen: 18, postGrain: 0 },
+  },
+  {
+    id: 'restore',
+    label: 'Restore',
+    summary: 'Cleans JPEG blocks and noise first, matches colors, and lightly sharpens.',
+    patch: { preDenoise: 25, preDeblock: true, preDeblur: 0, postColorMatch: true, postSharpen: 10, postGrain: 0 },
+  },
+  {
+    id: 'film',
+    label: 'Film',
+    summary: 'Matches colors with subtle organic film grain for an editorial look.',
+    patch: { preDenoise: 0, preDeblock: false, preDeblur: 0, postColorMatch: true, postSharpen: 0, postGrain: 25 },
+  },
+] as const;
+
+export function detectFinishPreset(opts: Partial<PreProcessOptions & PostPolishOptions>): FinishPresetId | 'custom' {
+  const cur = {
+    preDenoise: clampPct(opts.preDenoise),
+    preDeblock: Boolean(opts.preDeblock),
+    preDeblur: clampPct(opts.preDeblur),
+    postColorMatch: Boolean(opts.postColorMatch),
+    postSharpen: clampPct(opts.postSharpen),
+    postGrain: clampPct(opts.postGrain),
+  };
+  for (const p of FINISH_PRESETS) {
+    if (
+      cur.preDenoise === p.patch.preDenoise &&
+      cur.preDeblock === p.patch.preDeblock &&
+      cur.preDeblur === p.patch.preDeblur &&
+      cur.postColorMatch === p.patch.postColorMatch &&
+      cur.postSharpen === p.patch.postSharpen &&
+      cur.postGrain === p.patch.postGrain
+    ) {
+      return p.id;
+    }
+  }
+  return 'custom';
+}
+
 export function computeChannelStats(rgba: Uint8Array | Buffer): ChannelStats {
   const count = Math.floor(rgba.length / 4);
   if (count <= 0) {

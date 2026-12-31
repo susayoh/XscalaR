@@ -26,7 +26,7 @@ import {
   UPSCALE_MODE_INFO,
 } from './lib/engine';
 import type { Format, HistoryEntry, RecipePreset, Settings } from './lib/engine';
-import { clampPct, hasPostPolish, hasPreProcess } from './lib/image-ops';
+import { clampPct, detectFinishPreset, FINISH_PRESETS, hasPostPolish, hasPreProcess } from './lib/image-ops';
 import {
   clampCodeformerFidelity,
   clampFaceStrength,
@@ -118,6 +118,7 @@ export default function App() {
   const [resizingLog, setResizingLog] = useState(false);
   const [savingRecipe, setSavingRecipe] = useState(false);
   const [recipeName, setRecipeName] = useState('');
+  const [polishSlidersOpen, setPolishSlidersOpen] = useState(false);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -1468,6 +1469,44 @@ export default function App() {
             )}
           </div>
 
+          <div className="studio-card rounded-lg p-2.5 space-y-1.5">
+            {(() => {
+              const activeFinish = detectFinishPreset(activeCfg);
+              const finishInfo = FINISH_PRESETS.find((p) => p.id === activeFinish);
+              return (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className={labelCls}>Finish</span>
+                    {activeFinish === 'custom' && (
+                      <span className="text-[9px] font-mono px-1.5 py-px rounded bg-[#22211E] border border-[#312F2B] text-[#A6A29A]">
+                        Custom
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {FINISH_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => updateCfg(p.patch)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono border cursor-pointer transition-colors ${
+                          activeFinish === p.id
+                            ? 'bg-[#D97757]/18 border-[#D97757]/60 text-[#E58A6B] font-semibold'
+                            : 'bg-[#1A1917] border-[#2A2824] text-[#A6A29A] hover:text-[#ECEAE4]'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[9.5px] text-[#8D887F] leading-snug">
+                    {finishInfo ? finishInfo.summary : 'Custom sliders active — pick a preset above to simplify.'}
+                  </p>
+                </>
+              );
+            })()}
+          </div>
+
           <div className="studio-card rounded-lg p-2.5">
             <div className="flex items-center justify-between">
               <div className={labelCls}>Scale</div>
@@ -1827,8 +1866,17 @@ export default function App() {
             )}
           </div>
 
-          <div className="space-y-2 pt-1 border-t border-[#2A2824]/60">
-            <div className={labelCls}>Cleanup & Polish</div>
+          <div className="space-y-1.5 pt-1 border-t border-[#2A2824]/60">
+            <button
+              type="button"
+              onClick={() => setPolishSlidersOpen((v) => !v)}
+              className="w-full flex items-center justify-between text-[10px] font-mono text-[#A6A29A] hover:text-[#ECEAE4] cursor-pointer py-0.5"
+            >
+              <span>{polishSlidersOpen ? '▾' : '▸'} Fine-tune cleanup & polish</span>
+              <span className="text-[9px] text-[#6E6A63] capitalize">{detectFinishPreset(activeCfg)}</span>
+            </button>
+            {polishSlidersOpen && (
+            <div className="space-y-2 pt-1">
             <label className="flex items-center gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1907,6 +1955,8 @@ export default function App() {
                 className="w-full accent-[#D97757] cursor-pointer"
               />
             </div>
+            </div>
+            )}
           </div>
 
           <div>

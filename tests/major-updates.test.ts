@@ -25,6 +25,8 @@ import {
   applyFilmGrainRgba,
   clampPct,
   computeChannelStats,
+  detectFinishPreset,
+  FINISH_PRESETS,
   hasPostPolish,
   hasPreProcess,
 } from '../src/lib/image-ops';
@@ -218,5 +220,13 @@ describe('major updates', () => {
     expect(est128.tiles).toBeGreaterThan(est256.tiles * 2);
     expect(est128.seconds).toBeGreaterThan(est256.seconds * 1.35);
     expect(est128.seconds).toBeGreaterThan(550); // Realistic ~10-12m on RX 6500 XT with TTA at tile=128
+  });
+
+  it('detects all simple Finish presets and falls back to custom on manual edits', () => {
+    expect(detectFinishPreset(DEFAULT_SETTINGS)).toBe('none');
+    for (const preset of FINISH_PRESETS) {
+      expect(detectFinishPreset(preset.patch)).toBe(preset.id);
+    }
+    expect(detectFinishPreset({ ...FINISH_PRESETS[1].patch, postGrain: 33 })).toBe('custom');
   });
 });
