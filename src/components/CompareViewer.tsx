@@ -3,6 +3,7 @@ import { computeDiffHeatmapRgba, DIFF_GAIN_OPTIONS } from '../lib/diff-map';
 import type { DiffHeatmapStats } from '../lib/diff-map';
 import { computeComparisonExportLayout, formatBytes, sanitizeFilename } from '../lib/engine';
 import type { ImageStat } from '../lib/engine';
+import { InteractiveDotField } from './InteractiveDotField';
 
 interface CompareViewerProps {
   beforeSrc?: string;
@@ -307,6 +308,8 @@ export function CompareViewer({
   const beforeDecodedRef = useRef<DecodedEntry | null>(null);
   const afterDecodedRef = useRef<DecodedEntry | null>(null);
   const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const zHeldRef = useRef(false);
+  const zScrolledRef = useRef(false);
   const beforeAlphaRef = useRef(false);
   const afterAlphaRef = useRef(false);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
@@ -911,7 +914,10 @@ export function CompareViewer({
       if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (!beforeSrc) return;
         e.preventDefault();
-        setLoupeEnabled((v) => !v);
+        if (!e.repeat) {
+          zHeldRef.current = true;
+          zScrolledRef.current = false;
+        }
         return;
       }
       if (e.key.toLowerCase() === 'd' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -947,9 +953,21 @@ export function CompareViewer({
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space' || e.key.toLowerCase() === 'b') {
         setBlinkBefore(false);
+      } else if (e.key.toLowerCase() === 'z') {
+        const didScroll = zScrolledRef.current;
+        zHeldRef.current = false;
+        zScrolledRef.current = false;
+        // Plain Z tap toggles the loupe; holding Z + scroll only adjusts magnification
+        if (!didScroll && beforeSrc && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          setLoupeEnabled((v) => !v);
+        }
       }
     };
-    const onBlur = () => setBlinkBefore(false);
+    const onBlur = () => {
+      setBlinkBefore(false);
+      zHeldRef.current = false;
+      zScrolledRef.current = false;
+    };
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onBlur);
@@ -1046,7 +1064,9 @@ export function CompareViewer({
     setIsDraggingSplit(true);
   };
 
-  // Non-passive wheel listener so Ctrl/Cmd+scroll reliably prevents page zoom and zooms at cursor
+  // Non-passive wheel listener:
+  // - Ctrl/Cmd+scroll zooms the main image at cursor
+  // - Shift+scroll (when loupe open) or Z+scroll steps loupe magnification (2x..8x)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1055,11 +1075,27 @@ export function CompareViewer({
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18, e.clientX, e.clientY);
+        return;
+      }
+      const wantsLoupeZoom = zHeldRef.current || (e.shiftKey && loupeEnabled);
+      if (wantsLoupeZoom && e.deltaY !== 0) {
+        e.preventDefault();
+        if (zHeldRef.current) {
+          zScrolledRef.current = true;
+          if (!loupeEnabled) setLoupeEnabled(true);
+        }
+        const dir = e.deltaY < 0 ? 1 : -1;
+        setLoupeZoom((cur) => {
+          const idx = LOUPE_ZOOMS.indexOf(cur as (typeof LOUPE_ZOOMS)[number]);
+          const base = idx === -1 ? 2 : idx;
+          const next = Math.max(0, Math.min(LOUPE_ZOOMS.length - 1, base + dir));
+          return LOUPE_ZOOMS[next];
+        });
       }
     };
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
-  }, [beforeSrc, zoomBy]);
+  }, [beforeSrc, loupeEnabled, zoomBy]);
 
   const isCompleted = status === 'done' || status === 'skipped';
   const zoomLabel = zoomMode === 'fit' ? `Fit (${Math.round(effectiveZoom * 100)}%)` : `${Math.round(effectiveZoom * 100)}%`;
@@ -1325,7 +1361,7 @@ export function CompareViewer({
           className={loupeEnabled ? activeBtnCls : btnCls}
           disabled={!beforeSrc}
           onClick={() => setLoupeEnabled((v) => !v)}
-          title="Toggle circular loupe magnifier (Z to toggle, Esc to close)"
+          title="Toggle circular loupe magnifier (Z to toggle · Shift+scroll or Z+scroll to switch 2x–8x · Esc to close)"
         >
           Loupe
         </button>
@@ -1468,6 +1504,7 @@ export function CompareViewer({
         } ${isPanning ? 'cursor-grabbing' : loupeEnabled ? 'cursor-none' : beforeSrc ? 'cursor-grab' : ''}`}
       >
         {/* Viewport-sized canvas: never creates 65MP DOM/GPU layers, zero black boxes, razor-sharp at every zoom */}
+        {!beforeSrc && <InteractiveDotField />}
         <canvas ref={mainCanvasRef} className="absolute inset-0 w-full h-full block pointer-events-none" />
 
         {!beforeSrc && (
