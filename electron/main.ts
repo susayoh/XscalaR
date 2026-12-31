@@ -420,6 +420,25 @@ function statImage(p: string) {
   }
 }
 
+async function statImageAsync(p: string) {
+  const fast = statImage(p);
+  if (fast.width && fast.height) return fast;
+  // Large EXIF/XMP/ICC headers in modern JPEGs (e.g. Gemini outputs) can push SOF past 64 KB.
+  // Use sharp's header-only metadata reader so we always get exact dimensions without decoding pixels.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sharp = require('sharp');
+    sharp.cache(false);
+    const meta = await sharp(p, { limitInputPixels: false }).metadata();
+    if (meta.width && meta.height) {
+      return { ...fast, width: meta.width, height: meta.height };
+    }
+  } catch {
+    // fall back to fast header result
+  }
+  return fast;
+}
+
 function expandPaths(paths: string[]): string[] {
   const out: string[] = [];
   for (const p of paths) {
@@ -698,7 +717,7 @@ async function executeModelTarget(
     let rerunTiles: number[] = [];
     let runGpu: string | null = lastDetectedGpu;
 
-    const inputHeader = statImage(effectiveInputPath);
+    const inputHeader = await statImageAsync(effectiveInputPath);
     const hasInputDims = Boolean(inputHeader.width && inputHeader.height);
 
     if ((modelSettings.overlappedTiling || modelSettings.qualityMode) && hasInputDims) {
@@ -1352,7 +1371,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
     const jobSettings = resolveJobSettings(safeSettings, job);
     const resumeDir = options?.resumeMap?.[job.id] ?? job.resumeDir;
     if (!resumeDir && jobSettings.skipExisting && fs.existsSync(job.output)) {
-      const outputStat = statImage(job.output);
+      const outputStat = await statImageAsync(job.output);
       batchSkipped++;
       processedJobs++;
       send('job-status', { id: job.id, status: 'skipped', progress: 100, etaSeconds: undefined, elapsedMs: 0, outputStat });
@@ -1513,7 +1532,7 @@ async function runQueue(jobs: Job[], settings: Settings, options?: { resumeMap?:
         progress: 100,
         etaSeconds: undefined,
         elapsedMs,
-        outputStat: statImage(job.output),
+        outputStat: await statImageAsync(job.output),
         resumeDir: undefined,
         failedTileIndex: undefined,
         flaggedTiles: res.flaggedTiles,
@@ -1918,7 +1937,7 @@ app.whenReady().then(() => {
     return r.canceled ? null : r.filePaths[0];
   });
   ipcMain.handle('expand', (_e, paths: string[]) => expandPaths(paths));
-  ipcMain.handle('stat', (_e, p: string) => statImage(p));
+  ipcMain.handle('stat', (_e, p: string) => statImageAsync(p));
   ipcMain.handle('file-exists', (_e, p: string) => {
     try {
       return Boolean(p) && fs.existsSync(p);

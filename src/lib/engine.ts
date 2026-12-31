@@ -1172,23 +1172,37 @@ function estimateSingleModelSeconds(
   } else {
     secPerMp = 7.5;
     overheadSec = 2.5;
-    const effTile = resolveEffectiveTileSize(
+    let effTile = resolveEffectiveTileSize(
       { ...settings, model: modelId },
       opts.gpuName,
     );
+    // When GPU name isn't known yet (cold launch before first NCNN run), use the most conservative
+    // saved safe tile size for this model so pre-run ETA reflects actual RX 6500 XT tile splitting.
+    if (!opts.gpuName && settings.lastTileByGpuModel) {
+      const suffix = `::${modelId.trim().toLowerCase()}`;
+      for (const [k, v] of Object.entries(settings.lastTileByGpuModel)) {
+        if (k.toLowerCase().endsWith(suffix) && Number.isFinite(v) && v > 0) {
+          effTile = effTile === 0 ? v : Math.min(effTile, v);
+        }
+      }
+    }
     const reqOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : settings.tileOverlap;
     if (settings.overlappedTiling || settings.qualityMode) {
-      const { cropSize, overlap } = resolveCropSizeForTile(effTile, reqOverlap);
+      const rawCrop = resolveCropSizeForTile(effTile, reqOverlap);
+      const cropSize = rawCrop.cropSize;
+      const overlap = cropSize <= 128 ? Math.min(rawCrop.overlap, 32) : rawCrop.overlap;
       const grid = computeTileGrid(width, height, cropSize, overlap);
       tiles = grid.length;
       if (tiles > 1) {
         const totalTilePx = grid.reduce((acc, t) => acc + t.width * t.height, 0);
-        overlapFactor = Math.max(1, Math.min(2.8, totalTilePx / Math.max(1, width * height)));
-        tileOverheadSec = tiles * 0.14;
+        overlapFactor = Math.max(1, Math.min(4.5, totalTilePx / Math.max(1, width * height)));
+        const perTileOverhead = settings.tta || settings.qualityMode ? 0.72 : 0.25;
+        tileOverheadSec = tiles * perTileOverhead;
       }
     }
     if (settings.tta || settings.qualityMode) {
-      multiplier *= 3.8;
+      // NCNN TTA (-x) runs 8 augmented passes per tile (~5.8x wall time on 4 GB GPUs)
+      multiplier *= 5.8;
     }
     if (settings.shiftedPass) {
       multiplier *= 1.85;

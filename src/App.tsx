@@ -1351,19 +1351,26 @@ export default function App() {
                 : UPSCALE_MODE_INFO[activeMode].summary}
             </p>
             {shownEta && (
-              <div
-                className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-[#1A1917] border border-[#2A2824]"
-                title={`Range: ~${formatDuration(shownEta.lowSeconds)}–${formatDuration(shownEta.highSeconds)}${shownEta.tiles > 0 ? ` · ${shownEta.tiles} tiles` : ''} · ${shownEta.basis === 'calibrated' ? `calibrated from ${shownEta.sampleCount} recent run(s)` : 'heuristic estimate (improves after first run)'}`}
-              >
-                <span className="text-[10px] font-mono text-[#A6A29A]">
-                  {isItemScope ? 'Est. image' : `Est. (${queuedItems.length})`}
-                </span>
-                <span className="text-[10.5px] font-mono text-[#ECEAE4] font-medium">
-                  {shownEta.label}
-                  <span className="ml-1 text-[9px] font-normal text-[#6E6A63]">
-                    {shownEta.basis === 'calibrated' ? 'cal.' : 'est.'}
+              <div className="space-y-1">
+                <div
+                  className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-[#1A1917] border border-[#2A2824]"
+                  title={`Range: ~${formatDuration(shownEta.lowSeconds)}–${formatDuration(shownEta.highSeconds)}${shownEta.tiles > 0 ? ` · ${shownEta.tiles} tiles` : ''} · ${shownEta.basis === 'calibrated' ? `calibrated from ${shownEta.sampleCount} recent run(s)` : 'heuristic estimate (improves after first run)'}`}
+                >
+                  <span className="text-[10px] font-mono text-[#A6A29A]">
+                    {isItemScope ? 'Est. image' : `Est. (${queuedItems.length})`}
                   </span>
-                </span>
+                  <span className="text-[10.5px] font-mono text-[#ECEAE4] font-medium">
+                    {shownEta.label}
+                    <span className="ml-1 text-[9px] font-normal text-[#6E6A63]">
+                      {shownEta.basis === 'calibrated' ? 'cal.' : 'est.'}
+                    </span>
+                  </span>
+                </div>
+                {shownEta.seconds >= 300 && (activeCfg.qualityMode || activeCfg.tta) && (
+                  <p className="text-[9.5px] font-mono text-amber-300/90 leading-snug px-0.5">
+                    ⚠ {shownEta.tiles} tiles with Quality (TTA) — try Fast for much quicker results.
+                  </p>
+                )}
               </div>
             )}
           </div>

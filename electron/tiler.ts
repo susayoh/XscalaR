@@ -590,7 +590,10 @@ export async function upscaleWithOverlappedTiles(
   let activeTileSize = resolveEffectiveTileSize(settings, options?.knownGpuName);
   const requestedOverlap = settings.qualityMode ? QUALITY_MODE_PRESET.tileOverlap : settings.tileOverlap;
   // CRITICAL: cropSize <= exeTileSize guarantees realesrgan-ncnn-vulkan NEVER performs un-feathered internal sub-tiling!
-  const { cropSize, overlap: effectiveOverlap } = resolveCropSizeForTile(activeTileSize, requestedOverlap);
+  // On small <=128px fallback tiles, cap overlap at 32px so we don't hit 50% overlap (which multiplies tile count ~2.3x).
+  const rawCrop = resolveCropSizeForTile(activeTileSize, requestedOverlap);
+  const cropSize = rawCrop.cropSize;
+  const effectiveOverlap = cropSize <= 128 ? Math.min(rawCrop.overlap, 32) : rawCrop.overlap;
 
   const tiles = computeTileGrid(inW, inH, cropSize, effectiveOverlap);
   const inputStats = await getImagePixelStatsAsync(inputPath, getImagePixelStats);

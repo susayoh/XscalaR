@@ -15,6 +15,7 @@ import {
   createCustomRecipe,
   DEFAULT_SETTINGS,
   detectUpscaleMode,
+  estimateJobDuration,
   needsPostProcess,
   pickJobConfigOverride,
   resolveJobSettings,
@@ -197,5 +198,25 @@ describe('major updates', () => {
     const lumSame = diffRes.rgba[0] + diffRes.rgba[1] + diffRes.rgba[2];
     const lumDiff = diffRes.rgba[4] + diffRes.rgba[5] + diffRes.rgba[6];
     expect(lumDiff).toBeGreaterThan(lumSame + 250);
+  });
+
+  it('uses saved lastTileByGpuModel for pre-run ETA even before GPU name is known', () => {
+    const stat = { width: 1752, height: 2336, bytes: 2_481_768 };
+    const qualitySettings = {
+      ...DEFAULT_SETTINGS,
+      model: 'realesrgan-x4plus',
+      qualityMode: true,
+      tta: true,
+      tileOverlap: 64,
+      lastTileByGpuModel: {},
+    };
+    const est256 = estimateJobDuration(stat, qualitySettings);
+    const est128 = estimateJobDuration(stat, {
+      ...qualitySettings,
+      lastTileByGpuModel: { 'amd radeon rx6500 xt::realesrgan-x4plus': 128 },
+    });
+    expect(est128.tiles).toBeGreaterThan(est256.tiles * 2);
+    expect(est128.seconds).toBeGreaterThan(est256.seconds * 1.35);
+    expect(est128.seconds).toBeGreaterThan(550); // Realistic ~10-12m on RX 6500 XT with TTA at tile=128
   });
 });
